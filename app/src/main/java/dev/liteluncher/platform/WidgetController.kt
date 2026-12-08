@@ -33,7 +33,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
@@ -776,24 +775,29 @@ internal class LauncherWidgetHostView(context: Context) : AppWidgetHostView(cont
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
             clearHold()
             holding = false
-            down = MotionEvent.obtain(event)
-            waiting = true
-            postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
+            if (edit != null) {
+                down = MotionEvent.obtain(event)
+                waiting = true
+                postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
+            }
         }
+        val ended = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
         val first = down
-        if (event.pointerCount > 1 || (event.actionMasked == MotionEvent.ACTION_MOVE && first != null &&
-                (abs(event.x - first.x) > slop || abs(event.y - first.y) > slop))) clearHold()
-        val consumed = if (holding) true else super.dispatchTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            clearHold()
-            holding = false
+        if (ended || event.pointerCount > 1) clearHold()
+        else if (action == MotionEvent.ACTION_MOVE && first != null) {
+            val dx = event.x - first.x
+            val dy = event.y - first.y
+            if (dx * dx + dy * dy > slop.toFloat() * slop) clearHold()
         }
+        val consumed = if (holding) true else super.dispatchTouchEvent(event)
+        if (ended) holding = false
         // Capture a down on non-clickable widget background too, so subsequent movement
         // can cancel the hold before launcher editing is triggered.
-        return consumed || (event.actionMasked == MotionEvent.ACTION_DOWN && edit != null)
+        return consumed || (action == MotionEvent.ACTION_DOWN && edit != null)
     }
 
     override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
@@ -810,6 +814,7 @@ internal class LauncherWidgetHostView(context: Context) : AppWidgetHostView(cont
 
     override fun onDetachedFromWindow() {
         clearHold()
+        holding = false
         super.onDetachedFromWindow()
     }
 

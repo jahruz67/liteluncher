@@ -16,7 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -70,7 +70,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.Collator
 import java.text.Normalizer
@@ -89,9 +88,11 @@ fun HomeScreen(
     badges: Map<String, Int>,
     actions: WorkspaceActions,
     onEmpty: () -> Unit,
-    onDoubleTap: () -> Unit,
+    onDoubleTap: (() -> Unit)?,
     onVoice: (() -> Unit)? = null,
-    showDock: Boolean = true
+    showDock: Boolean = true,
+    listState: LazyListState = rememberLazyListState(),
+    onDockScrollTouch: (Boolean) -> Unit = {}
 ) {
     val prefs = state.prefs.home
     val appsByKey = remember(apps) { apps.associateBy { it.key } }
@@ -139,7 +140,7 @@ fun HomeScreen(
             PositionedWorkspace("home", state, apps, repository, prefs, badges, actions,
                 Modifier.weight(1f).fillMaxWidth().padding(
                     start = if (state.prefs.dock.side == "Left") dockInset else 0.dp,
-                    end = if (state.prefs.dock.side == "Right") dockInset else 0.dp))
+                    end = if (state.prefs.dock.side == "Right") dockInset else 0.dp), listState = listState)
         } else if (selected.isEmpty() && folders.isEmpty() && homeShortcuts.isEmpty()) {
             Box(Modifier.weight(1f)) {
                 EmptyCard(Icons.Rounded.Home, "A home of your own", "Hold an app in the app drawer to add it to Home.", "Add apps", { actions.navigate(Screen.APPS) })
@@ -224,7 +225,7 @@ fun HomeScreen(
     }
         if (showDock && state.prefs.dock.enabled) {
             Box(Modifier.align(if (state.prefs.dock.side == "Left") Alignment.CenterStart else Alignment.CenterEnd)) {
-                FloatingDock(state, apps, repository, badges, actions)
+                FloatingDock(state, apps, repository, badges, actions, onScrollTouch = onDockScrollTouch)
             }
         }
     }
@@ -455,7 +456,6 @@ fun AppDrawer(
     }
     val rows = content?.rows.orEmpty()
     val grid = rememberLazyGridState()
-    val scope = rememberCoroutineScope()
     val letters = remember { listOf("#", "1") + ('A'..'Z').map { it.toString() } }
     val positions = content?.positions.orEmpty()
     var scrubLetter by remember { mutableStateOf<String?>(null) }
@@ -467,7 +467,7 @@ fun AppDrawer(
     fun scrollTo(letter: String) {
         val index = letters.indexOf(letter)
         val nearest = letters.drop(index.coerceAtLeast(0)).firstOrNull { it in positions } ?: positions.keys.lastOrNull() ?: return
-        positions[nearest]?.let { target -> scope.launch { grid.scrollToItem(target) } }
+        positions[nearest]?.let { grid.requestScrollToItem(it) }
     }
     val showSearchBar = Screen.APPS in state.prefs.search.barScreens
     var searchBarHeight by remember { mutableStateOf(0.dp) }
@@ -525,21 +525,26 @@ fun AppDrawer(
             )) {
             Column(
                 Modifier.width(24.dp).fillMaxHeight().padding(vertical = 4.dp).pointerInput(positions) {
-                    detectDragGestures(onDragStart = { point ->
-                        val idx = (point.y / size.height * letters.size).toInt().coerceIn(0, letters.lastIndex)
-                        scrubY = point.y.coerceIn(0f, size.height.toFloat())
-                        scrubLetter = letters[idx]
-                        scrollTo(letters[idx])
-                    }, onDragEnd = { scrubLetter = null }, onDragCancel = { scrubLetter = null }, onDrag = { change, _ ->
-                        change.consume()
-                        val idx = (change.position.y / size.height * letters.size).toInt().coerceIn(0, letters.lastIndex)
-                        scrubY = change.position.y.coerceIn(0f, size.height.toFloat())
-                        val letter = letters[idx]
+                    fun scrub(y: Float) {
+                        if (size.height <= 0 || positions.isEmpty()) return
+                        scrubY = y.coerceIn(0f, size.height.toFloat())
+                        val index = (scrubY / size.height * letters.size).toInt().coerceIn(0, letters.lastIndex)
+                        val letter = letters[index]
                         if (scrubLetter != letter) {
                             scrubLetter = letter
                             scrollTo(letter)
                         }
-                    })
+                    }
+                    try {
+                        detectVerticalDragGestures(
+                            onDragStart = { scrub(it.y) },
+                            onDragEnd = { scrubLetter = null },
+                            onDragCancel = { scrubLetter = null },
+                            onVerticalDrag = { change, _ -> scrub(change.position.y) }
+                        )
+                    } finally {
+                        scrubLetter = null
+                    }
                 },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceEvenly

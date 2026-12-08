@@ -172,6 +172,7 @@ fun LauncherApp(
         Screen.FAVORITES in state.prefs.navigation.enabledScreens
     val verticalPager = rememberPagerState(initialPage = if (manager.current == Screen.FAVORITES) 1 else 0, pageCount = { 2 })
     val favoritesListState = rememberLazyListState()
+    val homeListState = rememberLazyListState()
 
     val toast: (String) -> Unit = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
     val launch: (AppEntry) -> Boolean = { app ->
@@ -212,7 +213,7 @@ fun LauncherApp(
     fun perform(binding: GestureBinding, navigationDirection: Direction = Direction.UP) {
         when (binding.action) {
             Action.NONE -> Unit
-            Action.NAVIGATE -> manager.swipe(navigationDirection, state.prefs.navigation)
+            Action.NAVIGATE -> manager.swipeTarget(navigationDirection, state.prefs.navigation)?.let(navigate)
             Action.HOME -> { panel = ""; query = ""; navigate(Screen.HOME) }
             Action.SEARCH -> navigate(Screen.SEARCH)
             Action.APPS -> navigate(Screen.APPS)
@@ -410,15 +411,16 @@ fun LauncherApp(
     }
     LaunchedEffect(homeSignal) {
         if (homeSignal > 0) {
-            val dismissing = panel.isNotEmpty() || appMenu != null || editApp != null || folder != null || emptyMenu || widgetPicker || folderMenu != null || editingFolder != null
+            val runHomeGesture = manager.current == Screen.HOME && panel.isEmpty() && appMenu == null && editApp == null &&
+                folder == null && !emptyMenu && !widgetPicker && folderMenu == null && editingFolder == null &&
+                !drag.isHolding && !pager.isScrollInProgress && !verticalPager.isScrollInProgress
             drag.cancel()
             panel = ""; appMenu = null; editAppKey = null; folder = null; emptyMenu = false; widgetPicker = false
             folderMenu = null; editingFolderId = null
             query = ""
-            focusManager.clearFocus(force = true)
-            keyboard?.hide()
-            if (manager.current != Screen.HOME) navigate(Screen.HOME)
-            else if (!dismissing) perform(state.prefs.gestures[Gesture.HOME] ?: GestureBinding(Action.HOME))
+            navigate(Screen.HOME)
+            val binding = state.prefs.gestures[Gesture.HOME]
+            if (runHomeGesture && binding != null && binding.action != Action.HOME) perform(binding)
         }
     }
     LaunchedEffect(voiceQuery) {
@@ -613,8 +615,8 @@ fun LauncherApp(
                     var completedNavigation by remember { mutableStateOf<Pair<Long, List<Screen>>?>(null) }
                     var completedVerticalNavigation by remember { mutableStateOf<Long?>(null) }
                     var workspacePointerCount by remember { mutableIntStateOf(0) }
-                    var pagerHandledGesture by remember { mutableStateOf(false) }
-                    var verticalPagerHandledGesture by remember { mutableStateOf(false) }
+                    var dockScrollTouch by remember { mutableStateOf(false) }
+                    val onDockScrollTouch: (Boolean) -> Unit = { dockScrollTouch = it }
                     var pageIndicatorsVisible by remember { mutableStateOf(true) }
                     LaunchedEffect(pager.isScrollInProgress, navigationRevision, manager.current) {
                         pageIndicatorsVisible = true
@@ -684,50 +686,57 @@ fun LauncherApp(
                         listOf(Gesture.SWIPE_UP, Gesture.SWIPE_DOWN).all {
                             state.prefs.gestures[it]?.action == Action.NAVIGATE
                         }
-                    BackHandler(enabled = folder == null && (horizontalPaging && pager.isScrollInProgress && manager.current in horizontalScreens ||
+                    BackHandler(enabled = drag.active == null && folder == null && (horizontalPaging && pager.isScrollInProgress && manager.current in horizontalScreens ||
                         verticalPaging && verticalPager.isScrollInProgress)) {
                         navigate(Screen.HOME)
                     }
-                    val gestureModifier = Modifier.launcherGestures(
-                        fingers = state.prefs.navigation.fingers,
-                        home = manager.current == Screen.HOME,
-                        interceptVerticalSwipes = !state.prefs.home.listMode && !swipeWithVerticalPager,
-                        interceptDownwardSwipes = !swipeWithVerticalPager && manager.current == Screen.FAVORITES && !favoritesListState.canScrollBackward,
-                        onPointerCountChange = { count ->
-                            if (count > 0) {
-                                if (workspacePointerCount == 0) {
-                                    pagerHandledGesture = false
-                                    verticalPagerHandledGesture = false
-                                }
-                                pagerHandledGesture = pagerHandledGesture || pager.isScrollInProgress
-                                verticalPagerHandledGesture = verticalPagerHandledGesture || verticalPager.isScrollInProgress
+                    fun swipeBinding(direction: Direction, fingers: Int): GestureBinding {
+                        val gesture = when (direction) {
+                            Direction.UP -> if (fingers == 2) Gesture.TWO_UP else Gesture.SWIPE_UP
+                            Direction.DOWN -> if (fingers == 2) Gesture.TWO_DOWN else Gesture.SWIPE_DOWN
+                            Direction.LEFT -> if (fingers == 2) Gesture.TWO_LEFT else Gesture.SWIPE_LEFT
+                            Direction.RIGHT -> if (fingers == 2) Gesture.TWO_RIGHT else Gesture.SWIPE_RIGHT
+                        }
+                        return state.prefs.gestures[gesture] ?: GestureBinding()
+                    }
+                    fun canHandleSwipe(direction: Direction, fingers: Int): Boolean {
+                        return when (swipeBinding(direction, fingers).action) {
+                            Action.NONE -> false
+                            Action.NAVIGATE -> {
+                                val target = manager.swipeTarget(direction, state.prefs.navigation)
+                                fingers >= state.prefs.navigation.fingers && target != null && (fingers != 1 || when (direction) {
+                                    Direction.LEFT, Direction.RIGHT -> !swipeWithPager
+                                    Direction.UP -> !swipeWithVerticalPager || manager.current != Screen.HOME
+                                    Direction.DOWN -> !swipeWithVerticalPager || manager.current != Screen.FAVORITES
+                                })
                             }
-                            if (count >= 2) drag.cancel()
+                            else -> true
+                        }
+                    }
+                    val gestureModifier = Modifier.launcherGestures(
+                        manager = manager,
+                        canSwipe = ::canHandleSwipe,
+                        interceptVerticalSwipe = { direction ->
+                            !dockScrollTouch && canHandleSwipe(direction, 1) && when (manager.current) {
+                                Screen.HOME -> when {
+                                    state.prefs.home.listMode -> if (direction == Direction.DOWN)
+                                        !homeListState.canScrollBackward else !homeListState.canScrollForward
+                                    else -> swipeWithVerticalPager && direction == Direction.DOWN
+                                }
+                                Screen.FAVORITES -> direction == Direction.DOWN && !favoritesListState.canScrollBackward
+                                else -> false
+                            }
+                        },
+                        onPointerCountChange = { count ->
                             if (count >= 2 && workspacePointerCount < 2 &&
-                                (swipeWithPager && manager.current in horizontalScreens || swipeWithVerticalPager &&
-                                    (manager.current == Screen.HOME || manager.current == Screen.FAVORITES))) {
+                                (swipeWithPager && manager.current in horizontalScreens && pager.isScrollInProgress ||
+                                    swipeWithVerticalPager && (manager.current == Screen.HOME || manager.current == Screen.FAVORITES) &&
+                                    verticalPager.isScrollInProgress)) {
                                 manager.navigate(manager.current, state.prefs.navigation)
                             }
                             workspacePointerCount = count
                         },
-                        onSwipe = swipe@{ direction, fingers ->
-                            if (fingers == 1 && swipeWithVerticalPager && verticalPagerHandledGesture &&
-                                (direction == Direction.UP || direction == Direction.DOWN)) return@swipe
-                            if (fingers == 1 && swipeWithPager && pagerHandledGesture && manager.current in horizontalScreens &&
-                                (direction == Direction.LEFT || direction == Direction.RIGHT)) return@swipe
-                            val gesture = when (direction) {
-                                Direction.UP -> if (fingers >= 2) Gesture.TWO_UP else Gesture.SWIPE_UP
-                                Direction.DOWN -> if (fingers >= 2) Gesture.TWO_DOWN else Gesture.SWIPE_DOWN
-                                Direction.LEFT -> if (fingers >= 2) Gesture.TWO_LEFT else Gesture.SWIPE_LEFT
-                                Direction.RIGHT -> if (fingers >= 2) Gesture.TWO_RIGHT else Gesture.SWIPE_RIGHT
-                            }
-                            val binding = state.prefs.gestures[gesture] ?: GestureBinding()
-                            if (binding.action == Action.NAVIGATE) {
-                                if (fingers >= state.prefs.navigation.fingers) manager.swipe(direction, state.prefs.navigation)
-                            }
-                            else perform(binding)
-                            folder = null
-                        },
+                        onSwipe = { direction, fingers -> perform(swipeBinding(direction, fingers), direction) },
                         onPinch = { inward -> perform(
                             state.prefs.gestures[if (inward) Gesture.PINCH_IN else Gesture.PINCH_OUT] ?: GestureBinding(),
                             if (inward) Direction.UP else Direction.DOWN
@@ -748,9 +757,12 @@ fun LauncherApp(
                                         badges = badges,
                                         actions = actions,
                                         onEmpty = { emptyMenu = true },
-                                        onDoubleTap = { perform(state.prefs.gestures[Gesture.DOUBLE_TAP] ?: GestureBinding()) },
+                                        onDoubleTap = state.prefs.gestures[Gesture.DOUBLE_TAP]?.takeIf { it.action != Action.NONE }
+                                            ?.let { binding -> { perform(binding) } },
+                                        listState = homeListState,
                                         onVoice = onVoice,
-                                        showDock = !horizontalPaging
+                                        showDock = !horizontalPaging,
+                                        onDockScrollTouch = onDockScrollTouch
                                     )
                                     Screen.APPS -> AppDrawer(
                                         state = state,
@@ -935,7 +947,7 @@ fun LauncherApp(
                                                     val progress = if (state.prefs.dock.showWhenScrolling && pager.isScrollInProgress) 0f else dockHideProgress
                                                     translationX = size.width * progress * if (left) -1f else 1f
                                                 }) {
-                                                FloatingDock(state, apps, model.apps, badges, actions, pager.isScrollInProgress)
+                                                FloatingDock(state, apps, model.apps, badges, actions, pager.isScrollInProgress, onDockScrollTouch)
                                             }
                                         }
                                     }
@@ -1142,7 +1154,8 @@ internal fun FloatingDock(
     repository: AppsRepository,
     badges: Map<String, Int>,
     actions: WorkspaceActions,
-    scrolling: Boolean = false
+    scrolling: Boolean = false,
+    onScrollTouch: (Boolean) -> Unit = {}
 ) {
     val prefs = state.prefs.dock
     var idleHidden by remember { mutableStateOf(false) }
@@ -1175,16 +1188,21 @@ internal fun FloatingDock(
     val theme = state.prefs.appearance.dock
     val shape = if (isRight) RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
         else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
-    BoxWithConstraints(Modifier.fillMaxHeight().width(dockWidth).windowInsetsPadding(WindowInsets.safeDrawing)
-        .pointerInput(Unit) {
-            try {
-                awaitPointerEventScope { while (true) {
+    val scrollTouch by rememberUpdatedState(onScrollTouch)
+    val dockTouch = Modifier.pointerInput(dockScroll) {
+        try {
+            awaitPointerEventScope {
+                while (true) {
                     touching = awaitPointerEvent().changes.any { it.pressed }
-                } }
-            } finally {
-                touching = false
+                    scrollTouch(touching && (dockScroll.canScrollBackward || dockScroll.canScrollForward))
+                }
             }
+        } finally {
+            touching = false
+            scrollTouch(false)
         }
+    }
+    BoxWithConstraints(Modifier.fillMaxHeight().width(dockWidth).windowInsetsPadding(WindowInsets.safeDrawing)
         .then(if (!prefs.preventChanges) Modifier.appDropTarget(AppDropTarget.Area(LayoutArea.DOCK), 1) else Modifier)) {
         val dockRows = remember(state.dockApps, state.dockFolders, state.shortcuts, state.positions) {
             val positions = state.workspacePositions("dock", 1, MAX_LAYOUT_APPS).sortedBy { it.row }
@@ -1204,7 +1222,7 @@ internal fun FloatingDock(
         val top = ((maxHeight - height) * prefs.alignment).coerceAtLeast(0.dp)
         CompositionLocalProvider(LocalContentColor provides surfaceContent(theme)) {
             if (hidden) {
-                IconButton(onClick = { idleHidden = false; interaction++ }, modifier = Modifier.align(Alignment.Center)) {
+                IconButton(onClick = { idleHidden = false; interaction++ }, modifier = Modifier.align(Alignment.Center).then(dockTouch)) {
                     Icon(if (isRight) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight, "Show dock")
                 }
             } else {
@@ -1212,6 +1230,7 @@ internal fun FloatingDock(
                 state = dockScroll,
                 Modifier.offset(y = top).width(dockWidth).height(height)
                     .clip(shape)
+                    .then(dockTouch)
                     .background(surfaceColor(theme, MaterialTheme.colorScheme.primary))
                     .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .7f * hoverProgress), shape),
                 contentPadding = PaddingValues(vertical = prefs.padding.dp),

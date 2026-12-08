@@ -155,12 +155,14 @@ fun AppContextMenu(
 
 @Composable
 private fun AnchoredIconMenu(anchor: Rect, onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    BackHandler(onBack = onDismiss)
+    val drag = LocalAppDrag.current
+    val dismiss: () -> Unit = { drag?.cancel(); onDismiss() }
+    BackHandler(onBack = dismiss)
     val background = MenuBackground
     var origin by remember { mutableStateOf(Offset.Zero) }
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().clickable(
-            interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss
+            interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = dismiss
         ))
         Layout(content = {
             content()
@@ -173,7 +175,10 @@ private fun AnchoredIconMenu(anchor: Rect, onDismiss: () -> Unit, content: @Comp
                 }, background)
             }
         }, modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 8.dp)
-            .onGloballyPositioned { origin = it.positionInRoot() }) { measurables, constraints ->
+            .onGloballyPositioned {
+                origin = it.positionInRoot()
+                drag?.onMenuPositioned()
+            }) { measurables, constraints ->
             val pointer = measurables[1].measure(constraints.copy(minWidth = 0, minHeight = 0))
             val menu = measurables[0].measure(constraints.copy(minWidth = 0, minHeight = 0,
                 maxHeight = (constraints.maxHeight - pointer.height).coerceAtLeast(0)))

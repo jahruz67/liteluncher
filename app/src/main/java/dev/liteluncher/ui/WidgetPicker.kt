@@ -6,7 +6,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -92,7 +93,7 @@ fun WidgetPicker(
     val feedback = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
     fun placement(provider: AppWidgetProviderInfo, point: Offset, span: WidgetItem?): WidgetItem? {
-        if (span == null || span.columns > prefs.columns || span.rows > prefs.rows ||
+        if (prefs.preventChanges || span == null || span.columns > prefs.columns || span.rows > prefs.rows ||
             canvasBounds.width <= 0 || canvasBounds.height <= 0 || !canvasBounds.contains(point)) return null
         val distance = if (rtl) canvasBounds.right - point.x else point.x - canvasBounds.left
         val column = (distance / canvasBounds.width * prefs.columns - span.columns / 2f)
@@ -152,22 +153,43 @@ fun WidgetPicker(
                             }
                             Surface(Modifier.fillMaxWidth().padding(start = 20.dp, bottom = 6.dp)
                                 .onGloballyPositioned { origin = it.positionInRoot() }
-                                .pointerInput(provider.provider) {
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = { point ->
-                                            feedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            keyboard?.hide()
-                                            pointer = origin + point
-                                            dragging = provider
-                                        },
-                                        onDrag = { change, _ -> change.consume(); pointer = origin + change.position },
-                                        onDragEnd = {
-                                            dropPlacement(provider, pointer)?.let { latestSelect(provider, it) }
-                                            dragging = null
-                                        },
-                                        onDragCancel = { dragging = null }
-                                    )
-                                }.clickable { keyboard?.hide(); onSelect(provider, null) },
+                                .clickable { keyboard?.hide(); onSelect(provider, null) }
+                                .pointerInput(provider.provider, page) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val press = awaitSinglePointerLongPress(down) ?: return@awaitEachGesture
+                                        val start = origin + press.position
+                                        feedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        var started = false
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.singleOrNull()
+                                                if (change == null || change.id != press.id || change.isConsumed) {
+                                                    event.changes.forEach { it.consume() }
+                                                    break
+                                                }
+                                                change.consume()
+                                                if (started && dragging !== provider) break
+                                                val point = origin + change.position
+                                                if (!change.pressed) {
+                                                    if (dragging === provider) {
+                                                        dropPlacement(provider, point)?.let { latestSelect(provider, it) }
+                                                    }
+                                                    break
+                                                }
+                                                if (!started && (point - start).getDistance() > viewConfiguration.touchSlop) {
+                                                    started = true
+                                                    keyboard?.hide()
+                                                    dragging = provider
+                                                }
+                                                pointer = point
+                                            }
+                                        } finally {
+                                            if (dragging === provider) dragging = null
+                                        }
+                                    }
+                                },
                                 color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.large) {
                                 Column(Modifier.padding(10.dp)) {
                                     WidgetPreview(provider, false, Modifier.fillMaxWidth().height(96.dp))

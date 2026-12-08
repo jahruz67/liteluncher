@@ -5,7 +5,6 @@ package dev.liteluncher.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
@@ -20,11 +19,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.isOutOfBounds
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -50,7 +52,11 @@ internal class AppDragController(private val onDragStart: () -> Unit, private va
     var menuAnchor by mutableStateOf(Rect.Zero)
     private var held: DraggedApp? = null
     val isHolding: Boolean get() = held != null
-    private var start = Offset.Zero
+    private var primaryPointer: PointerId? = null
+    var ownsSequence = false
+        private set
+    private var readyToDrag = false
+    private var movement = Offset.Zero
     private var slop = 0f
     val regions = mutableStateMapOf<Any, AppDropRegion>()
     val dismissedFolders = mutableStateListOf<String>()
@@ -67,21 +73,38 @@ internal class AppDragController(private val onDragStart: () -> Unit, private va
         }
     }
 
-    fun begin(app: AppEntry, source: LayoutArea?, token: Any, point: Offset, touchSlop: Float, folderId: String?, movingFolderId: String? = null, desktopPage: Int? = null) {
-        start = point
-        position = point
-        slop = touchSlop
-        dismissedFolders.clear()
-        held = DraggedApp(app, source, token, folderId, movingFolderId, desktopPage)
-        active = null
+    fun trackPointer(id: PointerId) {
+        primaryPointer = id
+        ownsSequence = false
     }
 
-    fun move(amount: Offset) {
+    fun begin(item: DraggedApp, pointerId: PointerId, touchSlop: Float, waitForMenu: Boolean): Boolean {
+        if (pointerId != primaryPointer) return false
+        readyToDrag = !waitForMenu
+        movement = Offset.Zero
+        slop = touchSlop
+        dismissedFolders.clear()
+        held = item
+        active = null
+        ownsSequence = true
+        return true
+    }
+
+    fun onMenuPositioned() {
+        if (held != null) readyToDrag = true
+    }
+
+    fun move(point: Offset, amount: Offset) {
         val item = held ?: return
-        position += amount
-        if (active == null && (position - start).getDistance() > slop) {
+        if (!readyToDrag) return
+        if (active == null) {
+            movement += amount
+            if (movement.getDistance() <= slop) return
+            position = point
             active = item
             onDragStart()
+        } else {
+            position = point
         }
         val sourceFolder = item.folderId
         if (active != null && sourceFolder != null && sourceFolder !in dismissedFolders) {
@@ -99,11 +122,10 @@ internal class AppDragController(private val onDragStart: () -> Unit, private va
         if (target != null) onDrop(item, target)
     }
 
-    fun cancel(token: Any? = null) {
-        if (token == null || held?.token === token) {
-            held = null
-            active = null
-        }
+    fun cancel() {
+        primaryPointer = null
+        held = null
+        active = null
     }
 }
 
@@ -113,21 +135,39 @@ internal val LocalAppDrag = staticCompositionLocalOf<AppDragController?> { null 
 internal fun Modifier.appDragInput(drag: AppDragController): Modifier = pointerInput(drag) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        drag.trackPointer(down.id)
         try {
             do {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
-                if (event.changes.count { it.pressed } > 1) drag.cancel()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (drag.isHolding) {
-                    drag.move(change.position - change.previousPosition)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change == null || change.isConsumed || event.changes.any { it.id != down.id && it.pressed }) {
+                    drag.cancel()
+                } else if (drag.isHolding) {
+                    if (change.pressed || drag.active != null) drag.move(change.position, change.position - change.previousPosition)
                     if (!change.pressed) drag.finish()
-                    change.consume()
                 }
+                if (drag.ownsSequence) event.changes.forEach { it.consume() }
             } while (event.changes.any { it.pressed })
         } finally {
             drag.cancel()
         }
     }
+}
+
+internal suspend fun AwaitPointerEventScope.awaitSinglePointerLongPress(down: PointerInputChange): PointerInputChange? {
+    if (currentEvent.changes.count { it.pressed } != 1) return null
+    var latest = down
+    val interrupted = withTimeoutOrNull<Unit>(viewConfiguration.longPressTimeoutMillis) {
+        while (true) {
+            val change = awaitPointerEvent().changes.singleOrNull() ?: return@withTimeoutOrNull
+            if (change.id != down.id || !change.pressed || change.isConsumed ||
+                change.isOutOfBounds(size, extendedTouchPadding) ||
+                (change.position - down.position).getDistance() > viewConfiguration.touchSlop) return@withTimeoutOrNull
+            if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) return@withTimeoutOrNull
+            latest = change
+        }
+    }
+    return latest.takeIf { interrupted == null }
 }
 
 @Composable
@@ -160,16 +200,16 @@ internal fun Modifier.appIconGestures(
     val drag = LocalAppDrag.current
     if (drag == null) return if (onClick == null && onMenu == null) this
         else combinedClickable(onClick = onClick ?: {}, onLongClick = onMenu)
-    val token = remember(app.key, area, folderId, desktopPage) { Any() }
+    val token = remember(app.key, area, folderId, movingFolderId, desktopPage) { Any() }
     val bounds = remember { mutableStateOf(Rect.Zero) }
-    val origin = remember { mutableStateOf(Offset.Zero) }
     val menu by rememberUpdatedState(onMenu)
     val anchorBounds by rememberUpdatedState(menuBounds)
     val click by rememberUpdatedState(onClick)
+    val latestApp by rememberUpdatedState(app)
     val feedback = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    // Menu placement follows the visible icon; drag coordinates still use the full tile.
+    // Anchor the menu to the visible icon when the tile includes a label or padding.
     val showMenu: () -> Unit = {
         drag.menuAnchor = anchorBounds?.invoke()?.takeUnless { it.isEmpty } ?: bounds.value
         menu?.invoke()
@@ -182,14 +222,23 @@ internal fun Modifier.appIconGestures(
         AppDropTarget.CreateFolder(area, app.key) else null
     return then(if (target != null) Modifier.appDropTarget(target, if (folderId != null) 5 else 4) else Modifier)
         .then(if (folderTarget != null) Modifier.appDropTarget(folderTarget, 5, centerOnly = true) else Modifier)
-        .onGloballyPositioned {
-            origin.value = it.positionInRoot()
-            bounds.value = it.boundsInRoot()
-        }
+        .onGloballyPositioned { bounds.value = it.boundsInRoot() }
         .alpha(if (drag.active?.token === token) .3f else 1f)
         .then(if (drag.active?.app?.key != app.key && drag.active != null &&
             (target != null && drag.hovered?.target == target || folderTarget != null && drag.hovered?.target == folderTarget))
             Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = .2f), RoundedCornerShape(16.dp)) else Modifier)
+        .pointerInput(drag, token) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val press = awaitSinglePointerLongPress(down) ?: return@awaitEachGesture
+                val item = DraggedApp(latestApp, area, token, folderId, movingFolderId, desktopPage)
+                val dragSlop = maxOf(viewConfiguration.touchSlop, 16.dp.toPx())
+                if (drag.begin(item, press.id, dragSlop, waitForMenu = menu != null)) {
+                    feedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showMenu()
+                }
+            }
+        }
         .then(if (onClick != null) Modifier
             .graphicsLayer {
                 val scale = if (pressed) .94f else 1f
@@ -199,19 +248,6 @@ internal fun Modifier.appIconGestures(
             .clickable(interactionSource = interactionSource, indication = null) { click?.invoke() }
         else Modifier)
         .semantics { if (onMenu != null) onLongClick(label = "App actions") { showMenu(); true } }
-        .pointerInput(drag, token) {
-            detectDragGesturesAfterLongPress(
-                onDragStart = { point ->
-                    feedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                    drag.begin(app, area, token, origin.value + point, viewConfiguration.touchSlop, folderId, movingFolderId, desktopPage)
-                    showMenu()
-                },
-                // The root owns movement and completion, including after this icon is disposed.
-                onDragEnd = {},
-                onDragCancel = {},
-                onDrag = { change, _ -> change.consume() }
-            )
-        }
 }
 
 @Composable
@@ -220,12 +256,12 @@ internal fun AppDragOverlay(drag: AppDragController, state: LauncherState, repos
     val halfIcon = with(LocalDensity.current) { 28.dp.roundToPx() }
     val folder = state.folders.find { it.id == active.movingFolderId }
     if (folder != null) {
-        Icon(androidx.compose.material.icons.Icons.Rounded.Folder, folder.name, Modifier.offset {
+        Icon(androidx.compose.material.icons.Icons.Rounded.Folder, folder.name, Modifier.absoluteOffset {
             IntOffset(drag.position.x.roundToInt() - halfIcon, drag.position.y.roundToInt() - halfIcon)
         }.size(56.dp))
         return
     }
-    AppIcon(active.app, repository, state, 56, Modifier.offset {
+    AppIcon(active.app, repository, state, 56, Modifier.absoluteOffset {
         IntOffset(drag.position.x.roundToInt() - halfIcon, drag.position.y.roundToInt() - halfIcon)
     }.clearAndSetSemantics {})
 }

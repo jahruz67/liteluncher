@@ -27,7 +27,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -147,11 +149,11 @@ internal fun WorkspaceEntry(key: String, container: String, state: LauncherState
 
 @Composable
 internal fun PositionedWorkspace(container: String, state: LauncherState, apps: List<AppEntry>, repository: AppsRepository,
-    prefs: GridPrefs, badges: Map<String, Int>, actions: WorkspaceActions, modifier: Modifier = Modifier) {
+    prefs: GridPrefs, badges: Map<String, Int>, actions: WorkspaceActions, modifier: Modifier = Modifier, listState: LazyListState? = null) {
     val keys = remember(state, container) { state.workspaceKeys(container) }
     if (prefs.listMode && !container.startsWith("desktop:")) {
         val appsByKey = remember(apps) { apps.associateBy { it.key } }
-        LazyColumn(modifier) {
+        LazyColumn(modifier, state = listState ?: rememberLazyListState()) {
             items(keys, key = { it }) { key ->
                 val app = appsByKey[key]
                 if (app != null) AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs,

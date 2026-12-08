@@ -286,19 +286,30 @@ private fun Modifier.widgetGridDrag(
     val commit by rememberUpdatedState(onCommit)
     val cancel by rememberUpdatedState(onCancel)
     return pointerInput(item.id, cellWidthDp, cellHeightDp, layoutDirection) {
+        if (cellWidthDp <= 0f || cellHeightDp <= 0f) return@pointerInput
         var origin = latestItem
         var distance = Offset.Zero
-        detectDragGestures(
-            onDragStart = { origin = latestItem; distance = Offset.Zero },
-            onDragEnd = { commit() }, onDragCancel = { cancel() },
-            onDrag = { change, amount ->
-                change.consume()
-                distance += amount
-                val horizontalDistance = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) -distance.x else distance.x
-                preview(origin, (horizontalDistance / (cellWidthDp * density)).roundToInt() to
-                    (distance.y / (cellHeightDp * density)).roundToInt())
-            }
-        )
+        var dragging = false
+        try {
+            detectDragGestures(
+                onDragStart = {
+                    origin = latestItem
+                    distance = Offset.Zero
+                    dragging = true
+                },
+                onDragEnd = { dragging = false; commit() },
+                onDragCancel = { dragging = false; cancel() },
+                onDrag = { change, amount ->
+                    change.consume()
+                    distance += amount
+                    val horizontalDistance = if (layoutDirection == LayoutDirection.Rtl) -distance.x else distance.x
+                    preview(origin, (horizontalDistance / (cellWidthDp * density)).roundToInt() to
+                        (distance.y / (cellHeightDp * density)).roundToInt())
+                }
+            )
+        } finally {
+            if (dragging) cancel()
+        }
     }
 }
 
