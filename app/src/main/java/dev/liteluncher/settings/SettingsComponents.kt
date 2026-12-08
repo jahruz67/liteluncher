@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
@@ -45,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -170,16 +172,22 @@ internal fun FloatSetting(
     onChange: (Float) -> Unit
 ) {
     val safeValue = if (value.isFinite()) value.coerceIn(range) else range.start
-    val fraction = if (range.endInclusive > range.start) (safeValue - range.start) / (range.endInclusive - range.start) else 0f
+    var draft by remember(title, range) { mutableStateOf<Float?>(null) }
+    val shown = draft ?: safeValue
+    val fraction = if (range.endInclusive > range.start) (shown - range.start) / (range.endInclusive - range.start) else 0f
     val active = MaterialTheme.colorScheme.primary
     val inactive = MaterialTheme.colorScheme.surfaceContainerHighest
     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(.42f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(display(safeValue), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            Text(display(shown), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
         }
         Spacer(Modifier.width(8.dp))
-        Slider(value = safeValue, onValueChange = onChange,
+        Slider(value = shown, onValueChange = { draft = it },
+            onValueChangeFinished = {
+                draft?.let { if (it != safeValue) onChange(it) }
+                draft = null
+            },
             modifier = Modifier.weight(.58f).height(32.dp).semantics { contentDescription = title },
             valueRange = range, steps = steps,
             thumb = { Box(Modifier.width(4.dp).height(20.dp).background(active, CircleShape)) },
@@ -234,12 +242,14 @@ internal fun <T> ChoiceSetting(
                     items(choices.size) { index ->
                         val choice = choices[index]
                         Row(
-                            Modifier.fillMaxWidth().clickable { onChange(choice.first); open = false }
+                            Modifier.fillMaxWidth().selectable(selected = value == choice.first, role = Role.RadioButton) {
+                                if (value != choice.first) onChange(choice.first)
+                                open = false
+                            }
                                 .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            RadioButton(selected = value == choice.first,
-                                onClick = { onChange(choice.first); open = false })
+                            RadioButton(selected = value == choice.first, onClick = null, modifier = Modifier.padding(end = 12.dp))
                             Text(choice.second, style = MaterialTheme.typography.bodyLarge,
                                 modifier = Modifier.weight(1f))
                         }
@@ -262,15 +272,17 @@ internal fun ValidatedTextSetting(
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(value) { mutableStateOf(value) }
-    val error = validate(draft.trim())
     SettingsLink(title, value) { draft = value; open = true }
-    if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) }, text = {
+    if (!open) return
+    val normalized = remember(draft) { normalize(draft) }
+    val error = remember(normalized) { validate(normalized) }
+    AlertDialog(onDismissRequest = { open = false }, title = { Text(title) }, text = {
         OutlinedTextField(value = draft, onValueChange = { draft = it }, label = { Text(title) },
             modifier = Modifier.fillMaxWidth(), singleLine = true, isError = error != null,
             supportingText = { Text(error ?: description) })
     }, confirmButton = {
-        TextButton(onClick = { if (error == null) { onSave(normalize(draft)); open = false } },
-            enabled = error == null && draft != value) { Text("Save") }
+        TextButton(onClick = { if (error == null) { onSave(normalized); open = false } },
+            enabled = error == null && normalized != value) { Text("Save") }
     }, dismissButton = { TextButton(onClick = { open = false }) { Text("Cancel") } })
 }
 

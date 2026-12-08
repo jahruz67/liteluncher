@@ -3,6 +3,8 @@ package dev.liteluncher.platform
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
 import android.graphics.Outline
+import android.os.Build
+import android.util.SizeF
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -32,12 +34,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import dev.liteluncher.data.DesktopPrefs
 import dev.liteluncher.data.WidgetItem
 import dev.liteluncher.data.borderPaddingDp
@@ -54,6 +59,7 @@ fun WidgetCanvas(
     onCanvasBounds: (Rect) -> Unit = {},
     blocked: List<WidgetItem> = emptyList(),
     isActive: Boolean = true,
+    placeholderOverflow: (@Composable ColumnScope.() -> Unit)? = null,
     overlay: @Composable BoxWithConstraintsScope.() -> Unit = {}
 ) {
     val resizeColor = MaterialTheme.colorScheme.primary
@@ -69,6 +75,7 @@ fun WidgetCanvas(
     val refreshes by controller.refreshes.collectAsState()
     val providerChanges by controller.providerChanges.collectAsState()
     val configuration = LocalConfiguration.current
+    val context = LocalContext.current
     val layoutDirection = LocalLayoutDirection.current
     var contextMenuWidget by remember(isActive) { mutableStateOf<Int?>(null) }
     var resizingWidgetId by remember(isActive) { mutableStateOf<Int?>(null) }
@@ -77,6 +84,7 @@ fun WidgetCanvas(
     LaunchedEffect(widgets, arranged) {
         if (arranged != widgets) currentChange(arranged)
         if (widgets.none { it.id == resizingWidgetId }) { resizingWidgetId = null; draft = null }
+        if (widgets.none { it.id == contextMenuWidget }) contextMenuWidget = null
     }
     LaunchedEffect(prefs.preventChanges) {
         if (prefs.preventChanges) { resizingWidgetId = null; draft = null; contextMenuWidget = null }
@@ -92,6 +100,13 @@ fun WidgetCanvas(
         draft = null
     }
 
+    fun moveToPage(item: WidgetItem, page: Int) {
+        val moved = controller.moveToPage(item, page)
+        if (moved == null) SystemActions.error(context, "There is no room for this widget on that page.")
+        else currentChange(currentItems.map { if (it.id == item.id) moved else it })
+        contextMenuWidget = null
+    }
+
     val padding = if (prefs.grid.borderPadding == "Default") prefs.padding else prefs.grid.borderPaddingDp
     Column(modifier.fillMaxSize().padding(padding.coerceIn(0, 64).dp)) {
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).onGloballyPositioned { onCanvasBounds(it.boundsInRoot()) }) {
@@ -100,9 +115,9 @@ fun WidgetCanvas(
             val cellWidth = canvasWidth / columns
             val cellHeight = canvasHeight / rows
             val gutter = if (prefs.widgetPadding) 8.dp else 0.dp
-            SideEffect { controller.syncGeometry(prefs, canvasWidth.value, canvasHeight.value) }
+            if (isActive) SideEffect { controller.syncGeometry(prefs, canvasWidth.value, canvasHeight.value) }
             overlay()
-            if (layout.overflow.isNotEmpty()) Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()
+            if (layout.overflow.isNotEmpty() || placeholderOverflow != null) Column(Modifier.align(Alignment.TopCenter).zIndex(1f).fillMaxWidth()
                 .heightIn(max = 144.dp).background(MaterialTheme.colorScheme.surface.copy(alpha = .92f))
                 .verticalScroll(rememberScrollState())) {
                 Text("Some widgets do not fit this grid. Increase the grid or free space.", style = MaterialTheme.typography.bodySmall)
@@ -115,17 +130,15 @@ fun WidgetCanvas(
                             val smaller = item.copy(columns = minimum.first, rows = minimum.second, column = 0, row = 0)
                             val candidate = WidgetGrid.place(smaller, layout.placed + blocked, columns, rows)
                             if (candidate != null) currentChange(currentItems.map { if (it.id == item.id) candidate else it })
+                            else SystemActions.error(context, "There is no room for this widget at its minimum size.")
                             contextMenuWidget = null
                         }, { controller.refresh(item.id); contextMenuWidget = null }, { remove(item) }, { contextMenuWidget = null },
-                            onPreviousPage = if (item.page > 0) ({ controller.moveToPage(item, item.page - 1)?.let { moved ->
-                                currentChange(currentItems.map { if (it.id == item.id) moved else it })
-                            }; contextMenuWidget = null }) else null,
-                            onNextPage = if (item.page + 1 < prefs.pageCount) ({ controller.moveToPage(item, item.page + 1)?.let { moved ->
-                                currentChange(currentItems.map { if (it.id == item.id) moved else it })
-                            }; contextMenuWidget = null }) else null
+                            onPreviousPage = if (item.page > 0) ({ moveToPage(item, item.page - 1) }) else null,
+                            onNextPage = if (item.page + 1 < prefs.pageCount) ({ moveToPage(item, item.page + 1) }) else null
                         )
                     }
                 }
+                placeholderOverflow?.invoke(this)
             }
 
             // Behind the widgets, so dismissing the selection cannot swallow the handles.
@@ -140,6 +153,7 @@ fun WidgetCanvas(
                     val itemHeight = (cellHeight * item.rows - gutter * 2).coerceAtLeast(1.dp)
                     val onEdit = { if (isActive) contextMenuWidget = saved.id }
                     val radius = (if (prefs.rounded) prefs.cornerRadius.coerceIn(0, 96) else 0).dp
+                    val leftStep = if (layoutDirection == LayoutDirection.Ltr) -1 else 1
 
                     Box(Modifier.offset(cellWidth * item.column + gutter, cellHeight * item.row + gutter)
                         .width(itemWidth).height(itemHeight)) {
@@ -150,8 +164,8 @@ fun WidgetCanvas(
                                 .semantics {
                                     customActions = listOf(CustomAccessibilityAction("Edit widget") { onEdit(); true }) +
                                         if (prefs.preventChanges) emptyList() else listOf(
-                                            "Move left" to item.copy(column = item.column - 1),
-                                            "Move right" to item.copy(column = item.column + 1),
+                                            "Move left" to item.copy(column = item.column + leftStep),
+                                            "Move right" to item.copy(column = item.column - leftStep),
                                             "Move up" to item.copy(row = item.row - 1),
                                             "Move down" to item.copy(row = item.row + 1),
                                             "Widen" to item.copy(columns = item.columns + 1),
@@ -176,20 +190,17 @@ fun WidgetCanvas(
                             onRelease = { it.release() }, onReset = null,
                             update = { frame ->
                                 frame.reconnect(controller, item.id, providerChanges, onEdit)
-                                frame.updateSize(itemWidth.value.roundToInt().coerceAtLeast(1),
-                                    itemHeight.value.roundToInt().coerceAtLeast(1), radius.value, onEdit)
+                                val committedWidth = (cellWidth * saved.columns - gutter * 2).value.roundToInt().coerceAtLeast(1)
+                                val committedHeight = (cellHeight * saved.rows - gutter * 2).value.roundToInt().coerceAtLeast(1)
+                                frame.updateSize(committedWidth, committedHeight, radius.value, onEdit)
                             }
                         )
                         WidgetContextMenu(contextMenuWidget == item.id,
                             !prefs.preventChanges, !prefs.preventChanges,
                             { resizingWidgetId = item.id; contextMenuWidget = null },
                             { controller.refresh(item.id); contextMenuWidget = null }, { remove(item) }, { contextMenuWidget = null },
-                            onPreviousPage = if (item.page > 0) ({ controller.moveToPage(item, item.page - 1)?.let { moved ->
-                                currentChange(currentItems.map { if (it.id == item.id) moved else it })
-                            }; contextMenuWidget = null }) else null,
-                            onNextPage = if (item.page + 1 < prefs.pageCount) ({ controller.moveToPage(item, item.page + 1)?.let { moved ->
-                                currentChange(currentItems.map { if (it.id == item.id) moved else it })
-                            }; contextMenuWidget = null }) else null)
+                            onPreviousPage = if (item.page > 0) ({ moveToPage(item, item.page - 1) }) else null,
+                            onNextPage = if (item.page + 1 < prefs.pageCount) ({ moveToPage(item, item.page + 1) }) else null)
 
                         if (isResizing) {
                             val provider = remember(controller, item.id, providerChanges, configuration) { controller.provider(item.id) }
@@ -302,9 +313,9 @@ private fun WidgetContextMenu(
             modifier = Modifier.height(40.dp), leadingIcon = { Icon(Icons.Rounded.AspectRatio, null) })
         DropdownMenuItem(text = { Text("Refresh") }, onClick = onRefresh,
             modifier = Modifier.height(40.dp), leadingIcon = { Icon(Icons.Rounded.Refresh, null) })
-        onPreviousPage?.let { action -> DropdownMenuItem(text = { Text("Move to previous page") }, onClick = action,
+        onPreviousPage?.let { action -> DropdownMenuItem(text = { Text("Move to previous page") }, onClick = action, enabled = canEdit,
             modifier = Modifier.height(40.dp), leadingIcon = { Icon(Icons.Rounded.ChevronLeft, null) }) }
-        onNextPage?.let { action -> DropdownMenuItem(text = { Text("Move to next page") }, onClick = action,
+        onNextPage?.let { action -> DropdownMenuItem(text = { Text("Move to next page") }, onClick = action, enabled = canEdit,
             modifier = Modifier.height(40.dp), leadingIcon = { Icon(Icons.Rounded.ChevronRight, null) }) }
         DropdownMenuItem(text = { Text("Remove") }, onClick = onRemove, enabled = canRemove,
             modifier = Modifier.height(40.dp), leadingIcon = { Icon(Icons.Rounded.Close, null) })
@@ -361,18 +372,26 @@ private class HostedWidgetFrame(
     }
 
     fun updateSize(widthDp: Int, heightDp: Int, radiusDp: Float, onEdit: () -> Unit) {
-        (widget as? LauncherWidgetHostView)?.edit = onEdit
-        if (widget == null) setOnLongClickListener { onEdit(); true }
+        val hosted = widget
+        (hosted as? LauncherWidgetHostView)?.edit = onEdit
+        if (hosted == null) setOnLongClickListener { onEdit(); true }
         val radiusPx = radiusDp * resources.displayMetrics.density
         if (radiusPx != cornerRadius) {
             cornerRadius = radiusPx
             invalidateOutline()
         }
-        if (lastWidth != widthDp || lastHeight != heightDp) {
-            lastWidth = widthDp
-            lastHeight = heightDp
+        if (hosted != null && (lastWidth != widthDp || lastHeight != heightDp)) {
             @Suppress("DEPRECATION")
-            runCatching { widget?.updateAppWidgetSize(null, widthDp, heightDp, widthDp, heightDp) }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    hosted.updateAppWidgetSize(null, listOf(SizeF(widthDp.toFloat(), heightDp.toFloat())))
+                } else {
+                    hosted.updateAppWidgetSize(null, widthDp, heightDp, widthDp, heightDp)
+                }
+            }.onSuccess {
+                lastWidth = widthDp
+                lastHeight = heightDp
+            }
         }
     }
 

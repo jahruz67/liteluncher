@@ -1,5 +1,6 @@
 package dev.liteluncher.data
 
+import dev.liteluncher.platform.WidgetGrid
 import java.util.UUID
 
 internal const val MAX_LAYOUT_FOLDERS = 128
@@ -10,7 +11,7 @@ enum class LayoutArea(val title: String) { HOME("Home"), DOCK("Dock"), FAVORITES
 internal sealed interface AppDropTarget {
     data class Area(val area: LayoutArea, val atKey: String? = null) : AppDropTarget
     data class CreateFolder(val area: LayoutArea, val atKey: String) : AppDropTarget
-    data class Folder(val id: String, val atKey: String? = null) : AppDropTarget
+    data class Folder(val id: String, val atKey: String? = null, val area: LayoutArea? = null, val desktopPage: Int? = null) : AppDropTarget
     data class DesktopCell(val page: Int, val column: Int, val row: Int) : AppDropTarget
     data object Remove : AppDropTarget
 }
@@ -30,8 +31,12 @@ internal fun LauncherState.layoutLocked(area: LayoutArea): Boolean = when (area)
 }
 
 internal fun LauncherState.layoutSpace(area: LayoutArea): Int = when (area) {
-    LayoutArea.HOME -> prefs.home.rows * prefs.home.columns - ((homeApps + homeFolders.map { "folder:$it" } + shortcuts.filter { it.container == "home" }.map { it.layoutKey }).distinct().sumOf { key -> positions.find { it.container == "home" && it.key == key }?.let { it.columns * it.rows } ?: 1 })
-    LayoutArea.DOCK -> MAX_LAYOUT_APPS - dockApps.size - dockFolders.size
+    LayoutArea.HOME -> {
+        val slots = workspacePositions("home", prefs.home.columns, prefs.home.rows)
+        if (slots.size < workspaceKeys("home").size) 0
+        else prefs.home.rows * prefs.home.columns - slots.sumOf { it.columns * it.rows }
+    }
+    LayoutArea.DOCK -> MAX_LAYOUT_APPS - dockApps.size - dockFolders.size - shortcuts.count { it.container == "dock" }
     LayoutArea.FAVORITES -> prefs.favorites.maxItems - favoriteApps.size
 }.coerceAtLeast(0)
 
@@ -51,17 +56,17 @@ internal fun LauncherState.withLayoutApps(area: LayoutArea, keys: List<String>):
 }
 
 private fun LauncherState.reorderPositions(container: String, before: List<String>, after: List<String>): LauncherState {
-    if (before.toSet() != after.toSet()) return this
+    if (before == after) return this
+    val keys = before.toSet()
+    if (keys != after.toSet()) return this
     val slots = workspacePositions(container,
         if (container == "home") prefs.home.columns else 1,
         if (container == "home") prefs.home.rows else MAX_LAYOUT_APPS)
-        .filter { it.key in before }
+        .filter { it.key in keys }
         .sortedWith(compareBy<ItemPosition> { it.row }.thenBy { it.column })
     if (slots.size != before.size) return this
-    val replacements = after.zip(slots).associate { (key, slot) -> slot.key to key }
-    return copy(positions = positions.map { position ->
-        if (position.container == container) replacements[position.key]?.let { position.copy(key = it) } ?: position else position
-    })
+    val replacements = after.zip(slots) { key, slot -> slot.copy(key = key) }
+    return copy(positions = positions.filterNot { it.container == container && it.key in keys } + replacements)
 }
 
 internal fun removeLayoutApp(state: LauncherState, area: LayoutArea, key: String): LauncherState {
@@ -111,6 +116,24 @@ internal fun moveLayoutApp(state: LauncherState, area: LayoutArea, key: String, 
     return state.withLayoutApps(area, list.moveLayoutItem(index, index + step))
 }
 
+internal fun moveWorkspaceEntry(state: LauncherState, area: LayoutArea, key: String, step: Int): LauncherState {
+    if (state.layoutLocked(area)) return state
+    if (area == LayoutArea.FAVORITES) return moveLayoutApp(state, area, key, step)
+    val container = if (area == LayoutArea.HOME) "home" else "dock"
+    val columns = if (area == LayoutArea.HOME) state.prefs.home.columns else 1
+    val rows = if (area == LayoutArea.HOME) state.prefs.home.rows else MAX_LAYOUT_APPS
+    val slots = state.workspacePositions(container, columns, rows)
+        .sortedWith(compareBy<ItemPosition> { it.row }.thenBy { it.column })
+    val index = slots.indexOfFirst { it.key == key }
+    val destination = index + step
+    if (index < 0 || destination !in slots.indices || destination == index) return state
+    val positions = slots.toMutableList()
+    positions[index] = slots[index].copy(key = slots[destination].key)
+    positions[destination] = slots[destination].copy(key = key)
+    val placed = slots.mapTo(hashSetOf()) { it.key }
+    return state.copy(positions = state.positions.filterNot { it.container == container && it.key in placed } + positions)
+}
+
 internal fun applyAppDrop(state: LauncherState, key: String, source: LayoutArea?, target: AppDropTarget, sourceFolder: String? = null): LayoutEditResult {
     if (source != null && state.layoutLocked(source)) return LayoutEditResult(state, "${source.title} is locked")
     if (sourceFolder != null && (state.folders.none { it.id == sourceFolder } || state.folderLocked(sourceFolder)))
@@ -136,40 +159,55 @@ internal fun applyAppDrop(state: LauncherState, key: String, source: LayoutArea?
     if (result.error != null || result.state == state) return result
     if (sourceFolder == null || staysInFolder) return result.copy(state = result.state.collapseSmallFolders())
     return result.copy(state = result.state.copy(folders = result.state.folders.map {
-        if (it.id == sourceFolder) it.copy(apps = it.apps - key) else it
+        if (it.id == sourceFolder) it.copy(apps = it.apps - key, entryOrder = it.entryOrder - key) else it
     }).collapseSmallFolders())
 }
 
-private fun placeDesktopApp(state: LauncherState, key: String, source: LayoutArea?, target: AppDropTarget.DesktopCell): LayoutEditResult {
+private fun placeDesktopApp(state: LauncherState, key: String, source: LayoutArea?, target: AppDropTarget.DesktopCell,
+    findFreeCell: Boolean = false): LayoutEditResult {
     if (state.prefs.desktop.preventChanges) return LayoutEditResult(state, "Desktop is locked")
     if (target.page !in 0 until state.prefs.desktop.pageCount) return LayoutEditResult(state, "This desktop page is unavailable")
-    val candidate = WidgetItem(0, target.column, target.row, 1, 1, target.page)
     val container = "desktop:${target.page}"
-    val occupied = state.workspacePositions(container, state.prefs.desktop.columns, state.prefs.desktop.rows)
-        .filterNot { it.key == key }.mapIndexed { index, p -> WidgetItem(-index - 1, p.column, p.row, p.columns, p.rows, target.page) } +
-        state.widgets + state.pendingWidgets.mapIndexed { index, p -> p.location().copy(id = -100_000 - index) }
-    if (!dev.liteluncher.platform.WidgetGrid.fits(candidate, occupied, state.prefs.desktop.columns, state.prefs.desktop.rows))
-        return LayoutEditResult(state, "This desktop cell is occupied")
+    val columns = state.prefs.desktop.columns
+    val rows = state.prefs.desktop.rows
+    val entries = state.workspacePositions(container, columns, rows)
+    val previous = entries.indexOfFirst { it.key == key }
+    val span = entries.getOrNull(previous)
+    val candidate = WidgetItem(0, target.column, target.row, span?.columns ?: 1, span?.rows ?: 1, target.page)
+    val appCells = entries.mapIndexed { index, p -> WidgetItem(-index - 1, p.column, p.row, p.columns, p.rows, target.page) }
+    val pending = state.pendingWidgets.filter { it.page == target.page }.mapIndexed { index, p ->
+        p.location().copy(id = -100_000 - index)
+    }
+    val visibleWidgets = WidgetGrid.arrange(state.widgets.filter { it.page == target.page }, columns, rows, appCells + pending).placed
+    val occupied = appCells.filterIndexed { index, _ -> index != previous } + pending + visibleWidgets
+    val placed = if (findFreeCell) WidgetGrid.place(candidate, occupied, columns, rows)
+        else candidate.takeIf { WidgetGrid.fits(it, occupied, columns, rows) }
+    if (placed == null) return LayoutEditResult(state, if (findFreeCell) "There is no free desktop cell for this folder" else "This desktop cell is occupied")
     var next = state.copy(desktopApps = state.desktopApps + (target.page to (state.desktopApps[target.page].orEmpty() + key).distinct()),
-        positions = state.positions.filterNot { it.container == container && it.key == key } + ItemPosition(key, container, target.column, target.row))
+        positions = state.positions.filterNot { it.container == container && it.key == key } +
+            ItemPosition(key, container, placed.column, placed.row, placed.columns, placed.rows))
     if (source != null && source != LayoutArea.FAVORITES) next = next.withLayoutApps(source, next.layoutApps(source) - key)
     return LayoutEditResult(next)
 }
 
 // Count shortcuts as folder members when normalizing restored layouts and edits.
 internal fun LauncherState.collapseSmallFolders(): LauncherState {
-    val small = folders.filter { folder -> folder.apps.size + shortcuts.count { it.container == "folder:${folder.id}" } == 1 }
+    if (folders.isEmpty()) return this
+    val folderShortcuts = shortcuts.filter { it.container.startsWith("folder:") }.groupBy { it.container }
+    val small = folders.filter { folder -> folder.apps.size + folderShortcuts["folder:${folder.id}"].orEmpty().size == 1 }
     if (small.isEmpty()) return this
     val ids = small.map { it.id }.toSet()
-    val replacements = small.associate { folder -> "folder:${folder.id}" to
-        (folder.apps.firstOrNull() ?: shortcuts.find { it.container == "folder:${folder.id}" }?.layoutKey) }
+    val byContainer = small.associateBy { "folder:${it.id}" }
+    val replacements = byContainer.mapValues { (container, folder) ->
+        folder.apps.firstOrNull() ?: folderShortcuts.getValue(container).single().layoutKey
+    }
     return copy(
         homeApps = (homeApps + small.filter { it.id in homeFolders }.flatMap { it.apps }).distinct(),
         dockApps = (dockApps + small.filter { it.id in dockFolders }.flatMap { it.apps }).distinct(),
         homeFolders = homeFolders - ids, dockFolders = dockFolders - ids,
         folders = folders.filterNot { it.id in ids },
         shortcuts = shortcuts.flatMap { shortcut ->
-            val folder = small.find { shortcut.container == "folder:${it.id}" }
+            val folder = byContainer[shortcut.container]
             if (folder == null) listOf(shortcut) else {
                 val targets = mutableListOf<String>()
                 if (folder.id in dockFolders) targets.add("dock")
@@ -184,13 +222,39 @@ internal fun LauncherState.collapseSmallFolders(): LauncherState {
         positions = positions.mapNotNull { position ->
             if (position.key !in replacements) position else replacements[position.key]?.let { position.copy(key = it) }
         },
-        desktopApps = desktopApps.mapValues { (_, keys) -> keys.mapNotNull { if (it in replacements) replacements[it] else it } }
+        desktopApps = desktopApps.mapValues { (_, keys) ->
+            keys.mapNotNull { key ->
+                val folder = byContainer[key]
+                if (folder == null) key else folder.apps.firstOrNull()
+            }.distinct()
+        }
     )
 }
 
-internal fun applyFolderDrop(state: LauncherState, id: String, source: LayoutArea?, target: AppDropTarget): LayoutEditResult {
+internal fun applyFolderDrop(state: LauncherState, id: String, source: LayoutArea?, target: AppDropTarget,
+    sourcePage: Int? = null): LayoutEditResult {
     if (state.folders.none { it.id == id }) return LayoutEditResult(state, "This folder no longer exists")
     if (state.folderLocked(id)) return LayoutEditResult(state, "This folder is locked")
+    if ((source == LayoutArea.HOME && id !in state.homeFolders) || (source == LayoutArea.DOCK && id !in state.dockFolders) ||
+        (sourcePage != null && "folder:$id" !in state.desktopApps[sourcePage].orEmpty())) {
+        return LayoutEditResult(state, "This folder is no longer on the source screen")
+    }
+    if (target is AppDropTarget.Folder && target.id == id) return LayoutEditResult(state)
+    fun LauncherState.withoutSource(targetArea: LayoutArea? = null, targetPage: Int? = null): LauncherState {
+        val sourceContainer = when {
+            source == LayoutArea.HOME && targetArea != source -> "home"
+            source == LayoutArea.DOCK && targetArea != source -> "dock"
+            sourcePage != null && targetPage != sourcePage -> "desktop:$sourcePage"
+            else -> return this
+        }
+        return copy(
+            homeFolders = if (sourceContainer == "home") homeFolders - id else homeFolders,
+            dockFolders = if (sourceContainer == "dock") dockFolders - id else dockFolders,
+            desktopApps = if (sourcePage != null && targetPage != sourcePage) desktopApps +
+                (sourcePage to (desktopApps[sourcePage].orEmpty() - "folder:$id")) else desktopApps,
+            positions = positions.filterNot { it.container == sourceContainer && it.key == "folder:$id" }
+        )
+    }
     if (target == AppDropTarget.Remove) return LayoutEditResult(state.copy(
         folders = state.folders.filterNot { it.id == id }, homeFolders = state.homeFolders - id,
         dockFolders = state.dockFolders - id,
@@ -199,42 +263,30 @@ internal fun applyFolderDrop(state: LauncherState, id: String, source: LayoutAre
         positions = state.positions.filterNot { it.key == "folder:$id" || it.container == "folder:$id" }
     ))
     if (target is AppDropTarget.DesktopCell) {
-        val nextState = state.copy(homeFolders = state.homeFolders - id, dockFolders = state.dockFolders - id,
-            desktopApps = state.desktopApps.mapValues { (_, keys) -> keys - "folder:$id" },
-            positions = state.positions.filterNot { it.key == "folder:$id" && it.container.startsWith("desktop:") })
-        return placeDesktopApp(nextState, "folder:$id", source, target)
+        val result = placeDesktopApp(state, "folder:$id", null, target)
+        return if (result.error != null) result else result.copy(state = result.state.withoutSource(targetPage = target.page))
     }
-    val targetDesktopEntry = (target as? AppDropTarget.Folder)?.let { tf ->
-        state.desktopApps.entries.find { "folder:${tf.id}" in it.value }
-    }
-    if (targetDesktopEntry != null) {
-        val page = targetDesktopEntry.key
-        val nextState = state.copy(homeFolders = state.homeFolders - id, dockFolders = state.dockFolders - id,
-            desktopApps = state.desktopApps.mapValues { (_, keys) -> keys - "folder:$id" },
-            positions = state.positions.filterNot { it.key == "folder:$id" })
-        for (row in 0 until nextState.prefs.desktop.rows) for (column in 0 until nextState.prefs.desktop.columns) {
-            val moved = placeDesktopApp(nextState, "folder:$id", source, AppDropTarget.DesktopCell(page, column, row))
-            if (moved.error == null) return moved
-        }
-        return LayoutEditResult(state, "There is no free desktop cell for this folder")
+    val targetPage = (target as? AppDropTarget.Folder)?.desktopPage
+    if (targetPage != null) {
+        val result = placeDesktopApp(state, "folder:$id", null, AppDropTarget.DesktopCell(targetPage, 0, 0), findFreeCell = true)
+        return if (result.error != null) result else result.copy(state = result.state.withoutSource(targetPage = targetPage))
     }
     val area = when (target) {
         is AppDropTarget.Area -> target.area
-        is AppDropTarget.Folder -> if (target.id in state.dockFolders) LayoutArea.DOCK else LayoutArea.HOME
+        is AppDropTarget.Folder -> target.area ?: return LayoutEditResult(state)
         else -> return LayoutEditResult(state)
     }
-    if (area == LayoutArea.FAVORITES || state.layoutLocked(area)) return LayoutEditResult(state)
-    if (source != area && state.layoutSpace(area) == 0) return LayoutEditResult(state, "${area.title} is full")
-    val list = (if (area == LayoutArea.HOME) state.homeFolders else state.dockFolders) - id
+    if (area == LayoutArea.FAVORITES) return LayoutEditResult(state)
+    if (state.layoutLocked(area)) return LayoutEditResult(state, "${area.title} is locked")
+    val before = if (area == LayoutArea.HOME) state.homeFolders else state.dockFolders
+    if (id !in before && state.layoutSpace(area) == 0) return LayoutEditResult(state, "${area.title} is full")
+    val list = before - id
     val at = (target as? AppDropTarget.Folder)?.id?.let { list.indexOf(it) } ?: -1
     val ordered = list.toMutableList().apply { add(if (at >= 0) at else size, id) }
     val next = state.copy(
-        homeFolders = if (area == LayoutArea.HOME) ordered else if (source == LayoutArea.HOME) state.homeFolders - id else state.homeFolders,
-        dockFolders = if (area == LayoutArea.DOCK) ordered else if (source == LayoutArea.DOCK) state.dockFolders - id else state.dockFolders,
-        desktopApps = state.desktopApps.mapValues { (_, keys) -> keys - "folder:$id" },
-        positions = state.positions.filterNot { it.container.startsWith("desktop:") && it.key == "folder:$id" }
-    )
-    val before = if (area == LayoutArea.HOME) state.homeFolders else state.dockFolders
+        homeFolders = if (area == LayoutArea.HOME) ordered else state.homeFolders,
+        dockFolders = if (area == LayoutArea.DOCK) ordered else state.dockFolders
+    ).withoutSource(targetArea = area)
     val container = if (area == LayoutArea.HOME) "home" else "dock"
     val anchor = (target as? AppDropTarget.Area)?.atKey ?: (target as? AppDropTarget.Folder)?.let { "folder:${it.id}" }
     return LayoutEditResult(if (anchor != null) next.positionBefore(state, container, "folder:$id", anchor)
@@ -294,7 +346,8 @@ private fun LauncherState.positionBefore(before: LauncherState, container: Strin
         val index = indexOf(anchor)
         add(if (index < 0) size else index, key)
     }
-    val cells = (old + workspacePositions(container, columns, rows).filter { p -> old.none { it.column == p.column && it.row == p.row } })
+    val oldCells = old.mapTo(hashSetOf()) { it.column to it.row }
+    val cells = (old + workspacePositions(container, columns, rows).filter { (it.column to it.row) !in oldCells })
         .sortedWith(compareBy<ItemPosition> { it.row }.thenBy { it.column })
     return copy(positions = positions.filterNot { it.container == container } + order.zip(cells) { item, cell -> cell.copy(key = item) })
 }
@@ -304,14 +357,17 @@ private fun placeFolderApp(state: LauncherState, key: String, source: LayoutArea
     val folder = state.folders.find { it.id == id } ?: return LayoutEditResult(state, "This folder no longer exists")
     if (state.folderLocked(id)) return LayoutEditResult(state, "This folder is on a locked layout")
     if (key !in folder.apps && folder.apps.size >= MAX_LAYOUT_APPS) return LayoutEditResult(state, "This folder is full")
-    val from = folder.apps.indexOf(key)
-    val to = target.atKey?.let { folder.apps.indexOf(it) } ?: -1
-    val ordered = if (from >= 0 && to >= 0) folder.apps.moveLayoutItem(from, to)
-        else (folder.apps - key).toMutableList().apply { add(if (to >= 0) to.coerceAtMost(size) else size, key) }
-    val replacements = folder.apps.zip(ordered).toMap()
-    val entryOrder = if (folder.apps.toSet() == ordered.toSet()) folder.entryOrder.map { replacements[it] ?: it }
-        else folder.entryOrder.filter { it !in folder.apps || it in ordered } + ordered.filter { it !in folder.entryOrder }
-    var next = state.copy(folders = state.folders.map { if (it.id == id) it.copy(apps = ordered, entryOrder = entryOrder.distinct()) else it })
+    val currentOrder = state.workspaceKeys("folder:$id")
+    val from = currentOrder.indexOf(key)
+    val to = target.atKey?.let(currentOrder::indexOf) ?: -1
+    val entryOrder = when {
+        from >= 0 && to >= 0 -> currentOrder.moveLayoutItem(from, to)
+        from >= 0 -> currentOrder
+        else -> currentOrder.toMutableList().apply { add(if (to >= 0) to else size, key) }
+    }
+    val appKeys = (folder.apps + key).toHashSet()
+    val ordered = entryOrder.filter { it in appKeys }
+    var next = state.copy(folders = state.folders.map { if (it.id == id) it.copy(apps = ordered, entryOrder = entryOrder) else it })
     if (source != null && source != LayoutArea.FAVORITES) next = next.withLayoutApps(source, next.layoutApps(source) - key)
     return LayoutEditResult(next)
 }

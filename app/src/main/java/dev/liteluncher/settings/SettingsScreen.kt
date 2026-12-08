@@ -272,7 +272,7 @@ private fun LazyListScope.badgeSettings(
             }
             ColorSetting("Badge Color", badge.color) { next -> update { it.copy(badges = it.badges.copy(color = next)) } }
             FloatSetting("Badge Size", badge.scale, .5f..1.5f) { next -> update { it.copy(badges = it.badges.copy(scale = next)) } }
-            ToggleSetting("Show notification count", badge.counts, "Show a number instead of a dot.") { next -> update { it.copy(badges = it.badges.copy(counts = next, style = if (next) "Count" else "Dot")) } }
+            ToggleSetting("Show notification count", dev.liteluncher.ui.badgeCounts(prefs), "Show a number instead of a dot.") { next -> update { it.copy(badges = it.badges.copy(counts = next, style = if (next) "Count" else "Dot")) } }
             TextButton(onClick = { dev.liteluncher.platform.LauncherNotificationService.refresh(context) }) { Text("Refresh badges") }
         }
     }

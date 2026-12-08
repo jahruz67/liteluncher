@@ -31,14 +31,15 @@ class LauncherNotificationService : NotificationListenerService() {
     private var generation = 0L
     private var pendingChanges = mutableMapOf<String, StatusBarNotification?>()
     private var pendingRanking: RankingMap? = null
-    private var rankingChanged = false
     private var rebuildRequested = false
     private var receiverRegistered = false
 
     private data class Batch(
         val changes: Map<String, StatusBarNotification?>, val ranking: RankingMap?,
-        val rankingChanged: Boolean, val rebuild: Boolean, val generation: Long
+        val rebuild: Boolean, val generation: Long
     )
+    private data class AppGroup(val packageName: String, val user: UserHandle, val group: String)
+    private class GroupCount(var children: Int = 0, var summary: Int = 0)
     private val profileReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             rebuild()
@@ -71,9 +72,6 @@ class LauncherNotificationService : NotificationListenerService() {
     private fun rebuild() {
         synchronized(workLock) {
             if (!listenerConnected) return
-            pendingChanges = mutableMapOf()
-            pendingRanking = null
-            rankingChanged = false
             rebuildRequested = true
             requests.trySend(Unit)
         }
@@ -97,8 +95,7 @@ class LauncherNotificationService : NotificationListenerService() {
         synchronized(workLock) {
             if (!listenerConnected) return
             if (sbn != null) pendingChanges[sbn.key] = if (removed) null else sbn
-            pendingRanking = rankingMap
-            rankingChanged = true
+            if (rankingMap != null) pendingRanking = rankingMap
             requests.trySend(Unit)
         }
     }
@@ -110,9 +107,9 @@ class LauncherNotificationService : NotificationListenerService() {
         for (request in requests) {
             val batch = synchronized(workLock) {
                 if (!listenerConnected) null else Batch(pendingChanges, pendingRanking,
-                    rankingChanged, rebuildRequested, generation).also {
+                    rebuildRequested, generation).also {
                     pendingChanges = mutableMapOf()
-                    rankingChanged = false
+                    pendingRanking = null
                     rebuildRequested = false
                 }
             }
@@ -121,7 +118,7 @@ class LauncherNotificationService : NotificationListenerService() {
                 profiles = null
                 continue
             }
-            if (batch.changes.isEmpty() && !batch.rankingChanged && !batch.rebuild &&
+            if (batch.changes.isEmpty() && batch.ranking == null && !batch.rebuild &&
                 appliedGeneration == batch.generation) continue
             if (appliedGeneration != batch.generation) {
                 records.clear()
@@ -130,15 +127,17 @@ class LauncherNotificationService : NotificationListenerService() {
                 appliedGeneration = batch.generation
             }
             if (batch.rebuild) {
-                records.clear()
-                runCatching { activeNotifications }.getOrNull().orEmpty().forEach { records[it.key] = it }
-                ranking = runCatching { currentRanking }.getOrNull()
+                runCatching { activeNotifications }.getOrNull()?.let { active ->
+                    records.clear()
+                    active.forEach { records[it.key] = it }
+                }
+                ranking = runCatching { currentRanking }.getOrNull() ?: ranking
                 profiles = null
             }
             batch.changes.forEach { (key, notification) ->
                 if (notification == null) records.remove(key) else records[key] = notification
             }
-            if (batch.rankingChanged) ranking = batch.ranking
+            if (batch.ranking != null) ranking = batch.ranking
             val allowed = profiles ?: loadProfiles().also { profiles = it }
             val result = countNotifications(ranking, allowed)
             synchronized(workLock) {
@@ -161,29 +160,26 @@ class LauncherNotificationService : NotificationListenerService() {
 
     private fun countNotifications(rankingMap: RankingMap?, profiles: Map<UserHandle, Long>): Map<String, Int> {
         val rank = Ranking()
-        val visible = records.values.asSequence().filter { sbn ->
-            if (sbn.user !in profiles) return@filter false
-            val badgeAllowed = rankingMap == null || !rankingMap.getRanking(sbn.key, rank) || rank.canShowBadge()
+        val counts = mutableMapOf<AppGroup, GroupCount>()
+        for (sbn in records.values) {
             val flags = sbn.notification.flags
-            badgeAllowed && flags and Notification.FLAG_ONGOING_EVENT == 0 &&
-                flags and Notification.FLAG_NO_CLEAR == 0
+            if (sbn.user !in profiles || flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR) != 0) continue
+            if (rankingMap?.getRanking(sbn.key, rank) == true && !rank.canShowBadge()) continue
+            val group = counts.getOrPut(AppGroup(sbn.packageName, sbn.user, sbn.groupKey)) { GroupCount() }
+            val number = sbn.notification.number.coerceIn(1, 9999)
+            if (flags and Notification.FLAG_GROUP_SUMMARY == 0) group.children = (group.children + number).coerceAtMost(9999)
+            else if (group.summary == 0) group.summary = number
         }
         val result = mutableMapOf<String, Int>()
-        visible.groupBy { it.packageName to it.user }.forEach { (identity, notifications) ->
-            // Group summaries count only when no child is present. A summary's number is
-            // otherwise commonly a duplicate of its children's unread counts.
-            val total = notifications.groupBy { it.groupKey }.values.sumOf { group ->
-                val children = group.filter { it.notification.flags and Notification.FLAG_GROUP_SUMMARY == 0 }
-                val counted = children.ifEmpty { group.take(1) }
-                counted.sumOf { it.notification.number.coerceAtLeast(1).coerceAtMost(9999) }
-            }.coerceAtMost(9999)
-            if (total > 0) {
-                val (packageName, user) = identity
-                val serial = profiles.getValue(user)
-                if (serial >= 0) result[badgeKey(packageName, serial)] = total
-                // Bare package entries refer only to the current user; work badges stay separate.
-                if (user == Process.myUserHandle()) result[packageName] = total
-            }
+        val currentUser = Process.myUserHandle()
+        fun add(key: String, number: Int) {
+            result[key] = ((result[key] ?: 0) + number).coerceAtMost(9999)
+        }
+        counts.forEach { (app, group) ->
+            val number = if (group.children > 0) group.children else group.summary
+            val serial = profiles.getValue(app.user)
+            if (serial >= 0) add(badgeKey(app.packageName, serial), number)
+            if (app.user == currentUser) add(app.packageName, number)
         }
         return result
     }
@@ -209,7 +205,6 @@ class LauncherNotificationService : NotificationListenerService() {
             generation += 1
             pendingChanges = mutableMapOf()
             pendingRanking = null
-            rankingChanged = false
             rebuildRequested = false
             mutableCounts.value = emptyMap()
             requests.trySend(Unit)

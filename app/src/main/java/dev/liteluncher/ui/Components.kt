@@ -75,15 +75,16 @@ fun AppIcon(app: AppEntry, repository: AppsRepository, state: LauncherState, siz
     val forceAdaptive = state.prefs.appearance.forceAdaptive
     val iconRevision by repository.iconRevision.collectAsStateWithLifecycle()
     val uri = override?.iconUri.orEmpty()
-    val backup = override?.backupIcon.takeIf { uri.isBlank() }
-    val cachedBackup = backup?.let { repository.imageLoader.cached(it) }
-    val cached = cachedBackup ?: if (uri.isBlank()) repository.cachedIconBitmap(app, pack, forceAdaptive) else repository.imageLoader.cachedCustom(uri)
+    val backup = override?.backupIcon
+    val cachedCustom = if (uri.isNotBlank()) repository.imageLoader.cachedCustom(uri) else null
+    val cachedBackup = if (cachedCustom == null) backup?.let { repository.imageLoader.cached(it) } else null
+    val cached = cachedCustom ?: cachedBackup ?: repository.cachedIconBitmap(app, pack, forceAdaptive)
     val bitmap by produceState<android.graphics.Bitmap?>(cached, app.key, uri, backup, pack, forceAdaptive, iconRevision) {
         value = cached
-        if (cachedBackup != null || (backup == null && cached != null)) return@produceState
+        if (cachedCustom != null || (uri.isBlank() && (cachedBackup != null || backup == null && cached != null))) return@produceState
         value = withContext(repository.imageLoader.dispatcher) {
-            backup?.let { repository.imageLoader.backup(it) } ?: cached ?:
-                repository.imageLoader.custom(uri) ?: repository.iconBitmap(app, pack, forceAdaptive)
+            repository.imageLoader.custom(uri) ?: backup?.let { repository.imageLoader.backup(it) }
+                ?: repository.iconBitmap(app, pack, forceAdaptive)
         }
     }
     val selectedShape = override?.shape ?: state.prefs.appearance.iconShape
@@ -93,7 +94,9 @@ fun AppIcon(app: AppEntry, repository: AppsRepository, state: LauncherState, siz
         if (displayed != null) Image(displayed.asImageBitmap(), contentDescription = null,
             modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         else Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
-            Text(app.label.take(1).uppercase(), color = MaterialTheme.colorScheme.onSecondaryContainer, fontSize = (size / 2).sp)
+            val label = override?.label?.ifBlank { app.label } ?: app.label
+            val initial = if (label.isNotEmpty()) label.substring(0, Character.charCount(Character.codePointAt(label, 0))).uppercase() else ""
+            Text(initial, color = MaterialTheme.colorScheme.onSecondaryContainer, fontSize = (size / 2).sp)
         }
     }
 }
@@ -117,9 +120,11 @@ fun AppTile(
             AppIcon(app, repository, state, iconSize, Modifier.onGloballyPositioned { iconBounds = it.boundsInRoot() })
             if (state.prefs.badges.enabled && badgeCount > 0) {
                 val badgeSize = ((if (showCount) 19 else 10) * state.prefs.badges.scale).dp
+                val badgeColor = remember(state.prefs.badges.color) { parseColor(state.prefs.badges.color) }
                 Box(Modifier.align(Alignment.TopEnd).offset(3.dp, (-3).dp).size(badgeSize)
-                    .background(parseColor(state.prefs.badges.color), CircleShape).border(2.dp, Ink, CircleShape), contentAlignment = Alignment.Center) {
-                    if (showCount) Text(if (badgeCount > 99) "99+" else "$badgeCount", color = contrastContent(parseColor(state.prefs.badges.color)), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    .semantics { contentDescription = "$badgeCount notifications" }
+                    .background(badgeColor, CircleShape).border(2.dp, Ink, CircleShape), contentAlignment = Alignment.Center) {
+                    if (showCount) Text(if (badgeCount > 99) "99+" else "$badgeCount", color = contrastContent(badgeColor), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -143,16 +148,22 @@ fun FolderTile(folder: FolderItem, apps: List<AppEntry>, repository: AppsReposit
         value = withContext(repository.imageLoader.dispatcher) { repository.imageLoader.custom(folder.iconUri) }
     }
     val backupBitmap = customBitmap ?: rememberBackupBitmap(folder.backupIcon, repository)
-    val representative = apps.firstOrNull { it.key in folder.apps } ?: AppEntry("folder:${folder.id}", context.packageName,
-        folder.name, android.content.ComponentName(context, dev.liteluncher.MainActivity::class.java), android.os.Process.myUserHandle())
+    val representative = remember(folder.id, folder.name, context) {
+        AppEntry("folder:${folder.id}", context.packageName, folder.name,
+            android.content.ComponentName(context, dev.liteluncher.MainActivity::class.java), android.os.Process.myUserHandle())
+    }
     val area = when (container) { "dock" -> LayoutArea.DOCK; "home" -> LayoutArea.HOME; else -> null }
+    val desktopPage = container.takeIf { it.startsWith("desktop:") }?.substringAfter(':')?.toIntOrNull()
     val folderPrefs = state.prefs.folders
     var iconBounds by remember { mutableStateOf(Rect.Zero) }
-    Column(modifier.semantics { contentDescription = folder.name }.clip(RoundedCornerShape(16.dp)).appDropTarget(AppDropTarget.Folder(folder.id), 3)
+    Column(modifier.semantics { contentDescription = folder.name }.clip(RoundedCornerShape(16.dp))
+        .appDropTarget(AppDropTarget.Folder(folder.id, area = area, desktopPage = desktopPage), 3)
         .then(Modifier.appIconGestures(representative, area,
-            !state.folderLocked(folder.id) && (container == "home" && folder.id in state.homeFolders || container == "dock" && folder.id in state.dockFolders || container.startsWith("desktop:") && folder.id in state.desktopApps.values.flatten()),
+            !state.folderLocked(folder.id) && (container == "home" && folder.id in state.homeFolders ||
+                container == "dock" && folder.id in state.dockFolders ||
+                desktopPage != null && "folder:${folder.id}" in state.desktopApps[desktopPage].orEmpty()),
             onClick, onLongClick, movingFolderId = folder.id,
-            desktopPage = container.takeIf { it.startsWith("desktop:") }?.substringAfter(':')?.toIntOrNull(),
+            desktopPage = desktopPage,
             menuBounds = { iconBounds })
         ).padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {

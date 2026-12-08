@@ -26,8 +26,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,7 +55,9 @@ internal fun ShortcutTile(shortcut: PinnedShortcut, state: LauncherState, apps: 
     prefs: GridPrefs, actions: WorkspaceActions, modifier: Modifier = Modifier, onLaunch: () -> Unit = {}) {
     val context = LocalContext.current
     val bitmap = rememberBackupBitmap(shortcut.backupIcon, repository)
-    val app = apps.firstOrNull { it.packageName == shortcut.packageName && it.key.substringAfterLast('|').toLongOrNull() == shortcut.userSerial }
+    val app = remember(apps, shortcut.packageName, shortcut.userSerial) {
+        apps.firstOrNull { it.packageName == shortcut.packageName && it.key.substringAfterLast('|').toLongOrNull() == shortcut.userSerial }
+    }
     Column(modifier.semantics { contentDescription = shortcut.label }.combinedClickable(onClick = {
         val user = context.getSystemService(UserManager::class.java)?.getUserForSerialNumber(shortcut.userSerial)
         if (user == null) SystemActions.error(context, "This shortcut's profile is unavailable")
@@ -91,9 +93,11 @@ internal fun ShortcutTile(shortcut: PinnedShortcut, state: LauncherState, apps: 
 @Composable
 internal fun WorkspaceEntry(key: String, container: String, state: LauncherState, apps: List<AppEntry>, repository: AppsRepository,
     prefs: GridPrefs, badges: Map<String, Int>, actions: WorkspaceActions, modifier: Modifier = Modifier, onLaunch: () -> Unit = {}) {
-    val folder = if (key.startsWith("folder:")) state.folders.find { "folder:${it.id}" == key } else null
-    val shortcut = state.shortcuts.find { it.layoutKey == key && it.container == container }
-    val app = apps.find { it.key == key }
+    val folder = remember(key, state.folders) {
+        if (key.startsWith("folder:")) state.folders.find { it.id == key.substringAfter(':') } else null
+    }
+    val shortcut = remember(key, container, state.shortcuts) { state.shortcuts.find { it.layoutKey == key && it.container == container } }
+    val app = remember(key, apps) { apps.find { it.key == key } }
     val area = when (container) { "home" -> LayoutArea.HOME; "dock" -> LayoutArea.DOCK; else -> null }
     val locked = when {
         container.startsWith("desktop:") -> state.prefs.desktop.preventChanges
@@ -124,7 +128,13 @@ internal fun WorkspaceEntry(key: String, container: String, state: LauncherState
             { actions.folderActions(folder) }, modifier, container)
         shortcut != null -> ShortcutTile(shortcut, state, apps, repository, prefs, actions, modifier, onLaunch)
         app != null -> AppTile(app, repository, state, prefs, badges[app.badgeKey] ?: 0, { if (actions.launch(app)) onLaunch() },
-            { if (container == "dock") actions.dockMenu(app) else actions.menu(app) }, modifier,
+            {
+                when {
+                    container == "dock" -> actions.dockMenu(app)
+                    container.startsWith("folder:") -> actions.folderMenu(app)
+                    else -> actions.menu(app)
+                }
+            }, modifier,
             draggable = !locked,
             dragArea = area, dragFolderId = container.takeIf { it.startsWith("folder:") }?.substringAfter(':'),
             desktopPage = container.takeIf { it.startsWith("desktop:") }?.substringAfter(':')?.toIntOrNull())
@@ -138,20 +148,25 @@ internal fun WorkspaceEntry(key: String, container: String, state: LauncherState
 @Composable
 internal fun PositionedWorkspace(container: String, state: LauncherState, apps: List<AppEntry>, repository: AppsRepository,
     prefs: GridPrefs, badges: Map<String, Int>, actions: WorkspaceActions, modifier: Modifier = Modifier) {
+    val keys = remember(state, container) { state.workspaceKeys(container) }
     if (prefs.listMode && !container.startsWith("desktop:")) {
-        Column(modifier.verticalScroll(rememberScrollState())) {
-            state.workspaceKeys(container).forEach { key ->
-                val app = apps.find { it.key == key }
+        val appsByKey = remember(apps) { apps.associateBy { it.key } }
+        LazyColumn(modifier) {
+            items(keys, key = { it }) { key ->
+                val app = appsByKey[key]
                 if (app != null) AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs,
                     draggable = container == "home" && !state.prefs.home.preventChanges,
-                    dragArea = if (container == "home") LayoutArea.HOME else null)
+                    dragArea = if (container == "home") LayoutArea.HOME else null, badgeCount = badges[app.badgeKey] ?: 0)
                 else WorkspaceListEntry(key, container, state, apps, repository, actions)
             }
         }
         return
     }
     val positions = remember(state, container, prefs.columns, prefs.rows) { state.workspacePositions(container, prefs.columns, prefs.rows) }
-    val overflow = state.workspaceKeys(container).filterNot { key -> positions.any { it.key == key } }
+    val overflow = remember(keys, positions) {
+        val placed = positions.mapTo(hashSetOf()) { it.key }
+        keys.filterNot { it in placed }
+    }
     BoxWithConstraints(modifier) {
         val cellWidth = maxWidth / prefs.columns
         val cellHeight = maxHeight / prefs.rows
@@ -169,10 +184,13 @@ internal fun PositionedWorkspace(container: String, state: LauncherState, apps: 
                         .width(cellWidth * position.columns).height(cellHeight * position.rows))
             }
         }
-        if (overflow.isNotEmpty()) Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = 144.dp)
-            .background(MaterialTheme.colorScheme.surface).verticalScroll(rememberScrollState())) {
-            Text("Entries outside the grid", style = MaterialTheme.typography.labelSmall)
-            overflow.forEach { key -> WorkspaceEntry(key, container, state, apps, repository, prefs.copy(iconScale = .5f, labels = true), badges, actions, Modifier.fillMaxWidth().height(76.dp)) }
+        if (overflow.isNotEmpty()) LazyColumn(Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = 144.dp)
+            .background(MaterialTheme.colorScheme.surface)) {
+            item { Text("Entries outside the grid", style = MaterialTheme.typography.labelSmall) }
+            items(overflow, key = { it }) { key ->
+                WorkspaceEntry(key, container, state, apps, repository, prefs.copy(iconScale = .5f, labels = true), badges, actions,
+                    Modifier.fillMaxWidth().height(76.dp))
+            }
         }
     }
 }
@@ -189,7 +207,7 @@ private fun WorkspaceListEntry(key: String, container: String, state: LauncherSt
             var iconBounds by remember { mutableStateOf(Rect.Zero) }
             val representative = apps.firstOrNull { it.key in folder.apps } ?: AppEntry("folder:${folder.id}", context.packageName,
                 folder.name, android.content.ComponentName(context, dev.liteluncher.MainActivity::class.java), android.os.Process.myUserHandle())
-            Row(Modifier.fillMaxWidth().height(72.dp).appDropTarget(AppDropTarget.Folder(folder.id), 3)
+            Row(Modifier.fillMaxWidth().height(72.dp).appDropTarget(AppDropTarget.Folder(folder.id, area = area), 3)
                 .appIconGestures(representative, area, !state.folderLocked(folder.id),
                     { actions.folder(folder, container == "dock") }, { actions.folderActions(folder) }, movingFolderId = folder.id,
                     menuBounds = { iconBounds })
@@ -209,9 +227,12 @@ private fun WorkspaceListEntry(key: String, container: String, state: LauncherSt
                 if (user == null) SystemActions.error(context, "This shortcut's profile is unavailable")
                 else actions.shortcut(NativeShortcut(shortcut.id, shortcut.packageName, shortcut.label, user))
             }, onLongClick = {
-                if (!locked) actions.update { current -> current.copy(shortcuts = current.shortcuts.filterNot {
-                    it.layoutKey == shortcut.layoutKey && it.container == shortcut.container
-                }) }
+                if (!locked) actions.update { current ->
+                    val currentLocked = if (container == "dock") current.prefs.dock.preventChanges else current.prefs.home.preventChanges
+                    if (currentLocked) current else current.copy(shortcuts = current.shortcuts.filterNot {
+                        it.layoutKey == shortcut.layoutKey && it.container == shortcut.container
+                    })
+                }
             }), verticalAlignment = Alignment.CenterVertically) {
                 when {
                     icon != null -> Image(icon.asImageBitmap(), null, Modifier.size(40.dp), contentScale = ContentScale.Fit)

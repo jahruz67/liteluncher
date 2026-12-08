@@ -3,22 +3,26 @@ package dev.liteluncher.data
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Xml
 import android.util.Base64
+import dev.liteluncher.platform.decodeIconUri
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
 import java.util.zip.ZipInputStream
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.xmlpull.v1.XmlPullParser
+import kotlin.math.roundToInt
 
 /** Converts a portable JSON backup or a Lynx XML archive before any saved state is changed. */
 internal object LauncherBackup {
     private const val MAX_BYTES = 1_048_576
+    private const val MAX_ICON_BYTES = 196_608
     private val json = Json { encodeDefaults = true }
+    private val imageFileName = Regex("[A-Za-z0-9_-]+\\.png")
     private val xmlRoots = mapOf(
         "settings.xml" to "settings", "desktop.xml" to "desktops", "dock.xml" to "dock",
         "folders.xml" to "folders", "favorite_applications.xml" to "favorite_applications",
@@ -28,8 +32,10 @@ internal object LauncherBackup {
 
     fun read(stream: InputStream): String {
         val bytes = readLimited(stream)
-        if (bytes.size < 4 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4b.toByte()) {
-            return bytes.toString(Charsets.UTF_8)
+        val zipSignature = bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4b.toByte() &&
+            ((bytes[2] == 3.toByte() && bytes[3] == 4.toByte()) || (bytes[2] == 5.toByte() && bytes[3] == 6.toByte()))
+        if (!zipSignature) {
+            return Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
         }
         val (documents, images) = readArchive(bytes)
         require(listOf("settings.xml", "desktop.xml", "dock.xml").all { it in documents }) {
@@ -41,9 +47,28 @@ internal object LauncherBackup {
     /** Embed picked icon images so exports do not depend on another device's URI grants. */
     fun portableIcons(context: Context, json: String, onMissingIcons: (Int) -> Unit = {}): String {
         val state = this.json.decodeFromString(LauncherState.serializer(), json)
+        val base = state.copy(
+            overrides = state.overrides.mapValues { (_, override) -> override.copy(iconUri = "") },
+            folders = state.folders.map { it.copy(iconUri = "") }
+        )
+        var remaining = MAX_BYTES - this.json.encodeToString(base).toByteArray(Charsets.UTF_8).size
+        require(remaining >= 0) { "Backup exceeds the 1 MiB limit before adding custom icons" }
         var missing = 0
-        fun icon(uri: String, fallback: BackupIcon?): BackupIcon? = runCatching { readIcon(context, uri) }
-            .getOrElse { if (fallback == null) missing++; fallback }
+        val includedIcons = mutableMapOf<String, BackupIcon>()
+        fun size(icon: BackupIcon?) = if (icon == null) 4 else this.json.encodeToString(icon).toByteArray(Charsets.UTF_8).size
+        fun icon(uri: String, fallback: BackupIcon?): BackupIcon? {
+            val picked = includedIcons[uri] ?: runCatching { readIcon(context, uri) }.getOrNull()
+            if (picked != null) {
+                val change = size(picked) - size(fallback)
+                if (change <= remaining) {
+                    remaining -= change
+                    includedIcons[uri] = picked
+                    return picked
+                }
+            }
+            if (fallback == null) missing++
+            return fallback
+        }
         val overrides = state.overrides.mapValues { (_, override) ->
             if (override.iconUri.isBlank()) override else override.copy(iconUri = "", backupIcon = icon(override.iconUri, override.backupIcon))
         }
@@ -51,40 +76,54 @@ internal object LauncherBackup {
             if (folder.iconUri.isBlank()) folder else folder.copy(iconUri = "", backupIcon = icon(folder.iconUri, folder.backupIcon))
         }
         onMissingIcons(missing)
-        return this.json.encodeToString(state.copy(overrides = overrides, folders = folders)).also {
-            require(it.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "Backup with icon images exceeds the 1 MiB limit" }
-        }
+        return this.json.encodeToString(base.copy(overrides = overrides, folders = folders))
     }
 
     private fun readIcon(context: Context, value: String): BackupIcon {
         val uri = Uri.parse(value)
-        require(uri.scheme in setOf("content", "android.resource")) { "Unsupported custom icon URI" }
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "A custom icon could not be read" }
-        var sample = 1
-        while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) sample *= 2
-        val bitmap = context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-        } ?: error("A custom icon could not be read")
+        val bitmap = decodeIconUri(context, uri) ?: error("A custom icon could not be read")
         try {
             val output = ByteArrayOutputStream()
             require(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) { "A custom icon could not be saved" }
-            require(output.size() <= 196_608) { "A custom icon is too large to back up" }
+            if (output.size() > MAX_ICON_BYTES) {
+                val scale = 192f / maxOf(bitmap.width, bitmap.height)
+                val thumbnail = Bitmap.createScaledBitmap(bitmap,
+                    (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+                    (bitmap.height * scale).roundToInt().coerceAtLeast(1), true)
+                try {
+                    output.reset()
+                    require(thumbnail.compress(Bitmap.CompressFormat.PNG, 100, output)) { "A custom icon could not be saved" }
+                } finally {
+                    if (thumbnail !== bitmap) thumbnail.recycle()
+                }
+            }
+            require(output.size() <= MAX_ICON_BYTES) { "A custom icon is too large to back up" }
             return BackupIcon(bitmap = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP))
         } finally { bitmap.recycle() }
     }
 
-    private fun readLimited(stream: InputStream, limit: Int = MAX_BYTES): ByteArray {
-        val output = ByteArrayOutputStream()
+    private fun readLimited(stream: InputStream): ByteArray = ByteArrayOutputStream().let { output ->
+        copyLimited(stream, MAX_BYTES, output)
+        output.toByteArray()
+    }
+
+    private fun copyLimited(stream: InputStream, limit: Int, output: ByteArrayOutputStream?): Int {
         val buffer = ByteArray(8192)
+        var size = 0
         while (true) {
-            val count = stream.read(buffer)
+            var count = stream.read(buffer)
             if (count < 0) break
-            require(count <= limit - output.size()) { "Backup exceeds the 1 MiB limit" }
-            output.write(buffer, 0, count)
+            if (count == 0) {
+                val byte = stream.read()
+                if (byte < 0) break
+                buffer[0] = byte.toByte()
+                count = 1
+            }
+            require(count <= limit - size) { "Backup exceeds the 1 MiB limit" }
+            output?.write(buffer, 0, count)
+            size += count
         }
-        return output.toByteArray()
+        return size
     }
 
     private fun readArchive(bytes: ByteArray): Pair<Map<String, Node>, Map<String, String>> {
@@ -96,17 +135,24 @@ internal object LauncherBackup {
             while (true) {
                 val entry = zip.nextEntry ?: break
                 require(++entries <= 128) { "Backup contains too many files" }
-                val content = readLimited(zip, MAX_BYTES - total)
-                total += content.size
-                if (entry.name.matches(Regex("[A-Za-z0-9_-]+\\.png"))) {
-                    require(entry.name !in images && content.size <= 196_608) { "Invalid or oversized backup icon" }
-                    images[entry.name] = Base64.encodeToString(content, Base64.NO_WRAP)
+                val rootName = xmlRoots[entry.name]
+                val isImage = imageFileName.matches(entry.name)
+                if (rootName == null && !isImage) {
+                    total += copyLimited(zip, MAX_BYTES - total, null)
+                    continue
                 }
-                val rootName = xmlRoots[entry.name] ?: continue
-                require(entry.name !in documents) { "Backup contains duplicate files" }
-                val root = parseXml(content)
-                require(root.name == rootName) { "Invalid Lynx backup file: ${entry.name}" }
-                documents[entry.name] = root
+                if (isImage) require(entry.name !in images) { "Backup contains duplicate files" }
+                else require(entry.name !in documents) { "Backup contains duplicate files" }
+                val output = ByteArrayOutputStream()
+                total += copyLimited(zip, if (isImage) minOf(MAX_BYTES - total, MAX_ICON_BYTES) else MAX_BYTES - total, output)
+                val content = output.toByteArray()
+                if (isImage) {
+                    images[entry.name] = Base64.encodeToString(content, Base64.NO_WRAP)
+                } else {
+                    val root = parseXml(content)
+                    require(root.name == rootName) { "Invalid Lynx backup file: ${entry.name}" }
+                    documents[entry.name] = root
+                }
             }
         }
         return documents to images
@@ -158,9 +204,14 @@ internal object LauncherBackup {
 
     private fun List<Node>.apps(): List<String> = filter { it.name == "application" }.mapNotNull(::appKey).distinct()
 
-    private fun Node.ordered(): List<Node> = children.sortedWith(compareBy<Node> {
-        it["position"].split(':').getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE
-    }.thenBy { it["position"].substringBefore(':').toIntOrNull() ?: Int.MAX_VALUE })
+    private fun Node.ordered(): List<Node> {
+        return children.map { node ->
+            val position = node["position"]
+            val row = position.substringAfter(':', "").substringBefore(':').toIntOrNull() ?: Int.MAX_VALUE
+            val column = position.substringBefore(':').toIntOrNull() ?: Int.MAX_VALUE
+            Triple(row, column, node)
+        }.sortedWith(compareBy({ it.first }, { it.second })).map { it.third }
+    }
 
     private fun Node.icon(images: Map<String, String>): BackupIcon? {
         val bitmap = images["${this["bitmap"]}.png"].orEmpty()
@@ -202,14 +253,18 @@ internal object LauncherBackup {
         val containers = linkedMapOf("home" to homeItems, "dock" to dockItems)
         desktopBoards.forEachIndexed { index, board -> containers["desktop:$index"] = board.ordered() }
         folderNodes.forEach { containers["folder:lynx-${it["id"]}"] = it.children }
-        val shortcutsById = documents["shortcuts.xml"]?.children("deep_shortcut").orEmpty().associate { node ->
+        val shortcutContainers = mutableMapOf<String, MutableSet<String>>()
+        containers.forEach { (container, items) ->
+            items.forEach { if (it.name == "shortcut") shortcutContainers.getOrPut(it["id"]) { linkedSetOf() }.add(container) }
+        }
+        val shortcutsById = linkedMapOf<String, PinnedShortcut>()
+        for (node in documents["shortcuts.xml"]?.children("deep_shortcut").orEmpty()) {
             val serial = node["user"].ifEmpty { "0" }.toLongOrNull()
             require(serial != null && serial >= 0) { "Invalid shortcut profile in Lynx backup" }
-            val container = containers.entries.firstOrNull { (_, children) ->
-                children.any { it.name == "shortcut" && it["id"] == node["db_id"] }
-            }?.key ?: "library"
-            node["db_id"] to PinnedShortcut(node["id"], node["package"], node["custom_label"].ifBlank { node["label"] },
-                serial, container, node.icon(images))
+            val id = node["db_id"]
+            require(id.isNotBlank() && id !in shortcutsById) { "Missing or duplicate Lynx shortcut ID" }
+            shortcutsById[id] = PinnedShortcut(node["id"], node["package"], node["custom_label"].ifBlank { node["label"] },
+                serial, "library", node.icon(images))
         }
         val folders = folderNodes.map { folder ->
             require(folder["id"].isNotBlank()) { "Lynx folder is missing its ID" }
@@ -218,7 +273,7 @@ internal object LauncherBackup {
         }
         require(folders.distinctBy { it.id }.size == folders.size) { "Duplicate Lynx folder ID" }
         val favorites = orderedFavorites(documents["favorite_applications.xml"]?.children("application").orEmpty())
-        val launches = documents["favorite_applications.xml"]?.children.orEmpty().mapNotNull { node ->
+        val launches = documents["favorite_applications.xml"]?.children("application").orEmpty().mapNotNull { node ->
             val key = appKey(node) ?: return@mapNotNull null
             key to (node["score"].toIntOrNull() ?: 0).coerceAtLeast(0)
         }.toMap()
@@ -243,13 +298,16 @@ internal object LauncherBackup {
             homeApps = homeItems.apps(), dockApps = dockItems.apps(), favoriteApps = favorites,
             homeFolders = homeItems.filter { it.name == "folder" }.map { "lynx-${it["id"]}" },
             dockFolders = dockItems.filter { it.name == "folder" }.map { "lynx-${it["id"]}" },
-            folders = folders, shortcuts = shortcutsById.values.toList(), launches = launches, positions = positions,
+            folders = folders, shortcuts = shortcutsById.flatMap { (id, shortcut) ->
+                val locations = shortcutContainers[id]
+                if (locations.isNullOrEmpty()) listOf(shortcut) else locations.map { shortcut.copy(container = it) }
+            }, launches = launches, positions = positions,
             pendingWidgets = pendingWidgets,
             lynxSettings = documents.getValue("settings.xml").children.associate { it.name to it["value"] },
             hiddenApps = documents["hidden_applications.xml"]?.children.orEmpty().apps().toSet(),
-            desktopApps = desktopBoards.mapIndexed { index, board ->
-                index to board.ordered().filter { it.name != "shortcut" }.mapNotNull { it.entryKey(shortcutsById) }.distinct()
-            }.toMap(),
+            desktopApps = desktopBoards.indices.associateWith { index ->
+                containers.getValue("desktop:$index").filter { it.name != "shortcut" }.mapNotNull { it.entryKey(shortcutsById) }.distinct()
+            },
             overrides = documents["custom_applications.xml"]?.children.orEmpty().mapNotNull { node ->
                 val key = appKey(node) ?: return@mapNotNull null
                 key to AppOverride(label = node["custom_label"].ifBlank { node["label"] }, backupIcon = node.icon(images))
@@ -266,17 +324,24 @@ internal object LauncherBackup {
         val result = mutableListOf<String>()
         for (start in nodes.filter { (it["name"] to it["profile"]) !in successors } + nodes) {
             var current: Node? = start
-            while (current != null && visited.add(appKey(current).orEmpty())) {
-                appKey(current)?.let(result::add)
+            while (current != null) {
+                val key = appKey(current) ?: break
+                if (!visited.add(key)) break
+                result.add(key)
                 current = byName[current["next"] to current["profile"]]
             }
         }
-        return result.distinct()
+        return result
     }
 
     private fun preferences(settings: Node, pages: Int): LauncherPrefs {
         val values = settings.children.associate { it.name to it["value"] }
-        fun flag(name: String, default: Boolean): Boolean = values[name]?.toBooleanStrictOrNull() ?: default
+        fun boolean(name: String): Boolean? = when (val value = values[name]) {
+            "0" -> false
+            "1" -> true
+            else -> value?.toBooleanStrictOrNull()
+        }
+        fun flag(name: String, default: Boolean): Boolean = boolean(name) ?: default
         fun number(name: String, default: Int): Int = values[name]?.toIntOrNull() ?: default
         fun scale(name: String, default: Float): Float = values[name]?.toFloatOrNull()?.takeIf { it.isFinite() } ?: default
         fun text(name: String, default: String): String = values[name]?.takeIf { it.isNotBlank() } ?: default
@@ -320,14 +385,16 @@ internal object LauncherBackup {
                 excludeFolders = flag("favorites_exclude_folders", defaults.favorites.excludeFolders)),
             folders = defaults.folders.copy(labels = flag("folder_show_text", defaults.folders.labels)),
             badges = defaults.badges.copy(enabled = flag("badge_show", defaults.badges.enabled), color = text("badge_color", defaults.badges.color),
-                counts = flag("badge_counts", defaults.badges.counts), scale = scale("badge_scale", defaults.badges.scale)),
+                counts = flag("badge_counts", defaults.badges.counts),
+                style = boolean("badge_counts")?.let { if (it) "Count" else "Dot" } ?: defaults.badges.style,
+                scale = scale("badge_scale", defaults.badges.scale)),
             appearance = defaults.appearance.copy(accent = text("accent_color", defaults.appearance.accent),
                 iconPack = text("icon_pack", defaults.appearance.iconPack), dim = scale("background_dim", defaults.appearance.dim)),
             behavior = defaults.behavior.copy(lockRotation = flag("lock_rotation", defaults.behavior.lockRotation),
                 showStatusBar = flag("show_status_bar", defaults.behavior.showStatusBar), returnHome = flag("return_home", defaults.behavior.returnHome),
                 wallpaperScroll = text("wallpaper_scroll", defaults.behavior.wallpaperScroll),
                 wallpaperAlignment = text("wallpaper_alignment", defaults.behavior.wallpaperAlignment)),
-            navigation = defaults.navigation.copy(infinite = values["screen_infinite_scrolling"]?.let { it != "0" } ?: defaults.navigation.infinite)
+            navigation = defaults.navigation.copy(infinite = flag("screen_infinite_scrolling", defaults.navigation.infinite))
         )
     }
 }

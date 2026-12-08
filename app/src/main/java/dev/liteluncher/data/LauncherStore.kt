@@ -33,6 +33,9 @@ private val Context.launcherPreferences by preferencesDataStore(
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
+internal const val MAX_SAVED_WIDGETS = 64
+internal const val MAX_SAVED_SHORTCUTS = 512
+
 /** Own at application scope. Every accepted command runs in order, including backup barriers. */
 class LauncherStore(context: Context) {
     private val applicationContext = context.applicationContext
@@ -43,14 +46,16 @@ class LauncherStore(context: Context) {
     private var closed = false
     private val mutableState = MutableStateFlow(LauncherState())
     private val mutableReady = MutableStateFlow(false)
+    private val mutableSnapshotLoaded = MutableStateFlow(false)
     private val mutableError = MutableStateFlow<String?>(null)
     private var recoveryNotice: String? = null
     // Accessed only by the command worker; raw JSON remains the transaction's source of truth.
     private var cachedSnapshot: Pair<String, LauncherState>? = null
 
     val state: StateFlow<LauncherState> = mutableState.asStateFlow()
-    /** True once persisted preferences have been loaded or recovered successfully. */
+    /** True when the initial load attempt has finished and the launcher can show its workspace. */
     val ready: StateFlow<Boolean> = mutableReady.asStateFlow()
+    val snapshotLoaded: StateFlow<Boolean> = mutableSnapshotLoaded.asStateFlow()
     val error: StateFlow<String?> = mutableError.asStateFlow()
 
     init {
@@ -72,6 +77,7 @@ class LauncherStore(context: Context) {
                                 commit(command.transform)
                                 command.result?.complete(Result.success(mutableState.value))
                             } catch (cancelled: CancellationException) {
+                                command.result?.completeExceptionally(cancelled)
                                 throw cancelled
                             } catch (failure: Exception) {
                                 // A failed transform/write leaves the last committed state intact.
@@ -84,6 +90,7 @@ class LauncherStore(context: Context) {
                             try {
                                 val current = decodeStored(dataStore.data.first()[SNAPSHOT])
                                 mutableState.value = current
+                                mutableSnapshotLoaded.value = true
                                 mutableReady.value = true
                                 val portableWidgets = current.widgets.mapNotNull { item ->
                                     val provider = item.provider.ifBlank {
@@ -109,10 +116,9 @@ class LauncherStore(context: Context) {
                                 commit { local ->
                                     val pageCount = maxOf(imported.prefs.desktop.pageCount,
                                         (local.widgets.maxOfOrNull { it.page } ?: -1) + 1)
-                                    val pendingWidgets = imported.pendingWidgets.filterNot { pending ->
-                                        local.widgets.any { widget -> widget.provider == pending.provider && widget.page == pending.page &&
-                                            widget.column == pending.column && widget.row == pending.row &&
-                                            widget.columns == pending.columns && widget.rows == pending.rows }
+                                    val localLocations = local.widgets.mapTo(hashSetOf()) { it.copy(id = 0, restoreKey = "") }
+                                    val pendingWidgets = imported.pendingWidgets.filterNot {
+                                        it.location().copy(id = 0, restoreKey = "") in localLocations
                                     }
                                     imported.copy(widgets = local.widgets, pendingWidgets = pendingWidgets, prefs = imported.prefs.copy(
                                         desktop = imported.prefs.desktop.copy(pageCount = pageCount)
@@ -172,7 +178,8 @@ class LauncherStore(context: Context) {
             current.copy(
                 launches = launches,
                 history = if (current.prefs.search.history) {
-                    (listOf(safeKey) + current.history.filterNot { it == safeKey }).take(MAX_HISTORY)
+                    if (current.history.firstOrNull() == safeKey) current.history
+                    else (listOf(safeKey) + current.history.filterNot { it == safeKey }).take(MAX_HISTORY)
                 } else current.history
             )
         }
@@ -226,7 +233,7 @@ class LauncherStore(context: Context) {
             val raw = preferences[SNAPSHOT]
             val current = decodeStored(raw)
             val transformed = transform(current)
-            val next = if (transformed == current) current else sanitize(transformed)
+            val next = if (transformed == current) current else sanitize(transformed, current.prefs)
             val json = if (next == current && cachedSnapshot?.first == raw && raw != null) raw else encode(next)
             if (json != raw) preferences[SNAPSHOT] = json
             committed = next
@@ -235,6 +242,7 @@ class LauncherStore(context: Context) {
         val next = checkNotNull(committed)
         cachedSnapshot = checkNotNull(committedJson) to next
         mutableState.value = next
+        mutableSnapshotLoaded.value = true
         mutableReady.value = true
         mutableError.value = recoveryNotice
     }
@@ -279,9 +287,7 @@ class LauncherStore(context: Context) {
         const val MAX_JSON_DEPTH = 32
         const val MAX_APPS = MAX_LAYOUT_APPS
         const val MAX_FOLDERS = MAX_LAYOUT_FOLDERS
-        const val MAX_SHORTCUTS = 512
         const val MAX_CONTACTS = 256
-        const val MAX_WIDGETS = 64
         const val MAX_LAUNCHES = 4_096
         const val MAX_HISTORY = 100
         const val MAX_HISTORY_LENGTH = 512
@@ -291,6 +297,9 @@ class LauncherStore(context: Context) {
         val HEX_COLOR = Regex("^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
         val AUTHORITY = Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
         val PACKAGE = Regex("^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*$")
+        val BACKUP_BITMAP = Regex("[A-Za-z0-9+/]*={0,2}")
+        val BACKUP_RESOURCE = Regex("[A-Za-z0-9_./:]+")
+        val BORDER_PADDINGS = setOf("Default", "None", "Small", "Large")
         val JSON = Json {
             encodeDefaults = true
             ignoreUnknownKeys = true
@@ -299,15 +308,16 @@ class LauncherStore(context: Context) {
         }
 
         fun checkSize(value: String) {
-            require(value.length <= MAX_JSON_BYTES && value.toByteArray(Charsets.UTF_8).size <= MAX_JSON_BYTES) {
+            require(value.length <= MAX_JSON_BYTES && (value.length <= MAX_JSON_BYTES / 3 ||
+                value.toByteArray(Charsets.UTF_8).size <= MAX_JSON_BYTES)) {
                 "Backup exceeds the 1 MiB limit"
             }
         }
 
-        fun encode(value: LauncherState): String = JSON.encodeToString(value).also(::checkSize)
+        fun encode(value: LauncherState): String = JSON.encodeToString(value)
 
         fun decode(value: String, portable: Boolean): LauncherState {
-            checkSize(value)
+            if (portable) checkSize(value)
             // Bound recursion before the JSON parser sees potentially hostile nested input.
             var depth = 0
             var inString = false
@@ -336,14 +346,15 @@ class LauncherStore(context: Context) {
             return sanitize(JSON.decodeFromJsonElement(LauncherState.serializer(), payload))
         }
 
-        fun sanitize(value: LauncherState): LauncherState {
-            val requested = sanitizePrefs(value.prefs)
+        fun sanitize(value: LauncherState, previousPrefs: LauncherPrefs? = null): LauncherState {
+            val requested = previousPrefs?.takeIf { it == value.prefs } ?: sanitizePrefs(value.prefs)
             // Keep populated pages reachable instead of clamping or deleting their contents.
             val prefs = requested.copy(desktop = requested.desktop.copy(pageCount = maxOf(requested.desktop.pageCount, value.minimumDesktopPages)))
             val folders = value.folders.asSequence().mapNotNull { folder ->
                 val id = key(folder.id) ?: return@mapNotNull null
                 folder.copy(id = id, name = text(folder.name, 128), apps = keys(folder.apps, MAX_APPS), iconUri = safeUri(folder.iconUri),
-                    entryOrder = folder.entryOrder.mapNotNull { key(it, 2_048) }.distinct().take(MAX_APPS), backupIcon = backupIcon(folder.backupIcon))
+                    entryOrder = folder.entryOrder.asSequence().mapNotNull { key(it, 2_048) }.distinct().take(MAX_APPS).toList(),
+                    backupIcon = backupIcon(folder.backupIcon))
             }.distinctBy { it.id }.take(MAX_FOLDERS).toList()
             val folderIds = folders.map { it.id }.toSet()
             val overrides = linkedMapOf<String, AppOverride>()
@@ -359,7 +370,7 @@ class LauncherStore(context: Context) {
                 if (launches.size >= MAX_LAUNCHES) break
             }
             val widgets = value.widgets.asSequence().filter { it.id > 0 }.distinctBy { it.id }
-                .take(MAX_WIDGETS).map { widget ->
+                .take(MAX_SAVED_WIDGETS).map { widget ->
                     val column = widget.column.coerceIn(0, MAX_COLUMNS - 1)
                     val row = widget.row.coerceIn(0, MAX_ROWS - 1)
                     widget.copy(column = column, row = row, page = widget.page.coerceIn(0, 15),
@@ -374,7 +385,7 @@ class LauncherStore(context: Context) {
                 shortcut.copy(id = id, packageName = packageName, label = text(shortcut.label, 128),
                     userSerial = shortcut.userSerial.coerceAtLeast(0), container = text(shortcut.container, 512),
                     backupIcon = backupIcon(shortcut.backupIcon))
-            }.distinctBy { it.layoutKey to it.container }.take(MAX_SHORTCUTS).toList()
+            }.distinctBy { it.layoutKey to it.container }.take(MAX_SAVED_SHORTCUTS).toList()
             return value.copy(
                 schemaVersion = SCHEMA_VERSION, prefs = prefs,
                 homeApps = keys(value.homeApps, MAX_APPS), dockApps = keys(value.dockApps, MAX_APPS),
@@ -384,19 +395,19 @@ class LauncherStore(context: Context) {
                 dockFolders = keys(value.dockFolders, MAX_FOLDERS).filter { it in folderIds },
                 widgets = widgets,
                 desktopApps = value.desktopApps.filterKeys { it in 0..15 }
-                    .mapValues { keys(it.value, MAX_APPS) },
+                    .mapValues { entry -> keys(entry.value.filterNot { it.startsWith("shortcut:") }, MAX_APPS) },
                 contacts = value.contacts.asSequence().map { safeUri(it, contact = true) }
                     .filter { it.isNotEmpty() }.distinct().take(MAX_CONTACTS).toList(),
                 shortcuts = shortcuts, overrides = overrides, launches = launches,
                 history = value.history.asSequence().map { text(it, MAX_HISTORY_LENGTH) }
-                    .filter { it.isNotEmpty() }.distinctBy { it.lowercase(Locale.ROOT) }.take(MAX_HISTORY).toList()
+                    .filter { it.isNotEmpty() }.distinct().take(MAX_HISTORY).toList()
             ).collapseSmallFolders().sanitizePositions()
         }
 
         fun backupIcon(icon: BackupIcon?): BackupIcon? = icon?.copy(
-            bitmap = icon.bitmap.takeIf { it.length <= 262_144 && it.matches(Regex("[A-Za-z0-9+/]*={0,2}")) }.orEmpty(),
+            bitmap = icon.bitmap.takeIf { it.length <= 262_144 && BACKUP_BITMAP.matches(it) }.orEmpty(),
             packageName = icon.packageName.takeIf { it.length <= 255 && PACKAGE.matches(it) }.orEmpty(),
-            resourceName = icon.resourceName.takeIf { it.length <= 255 && it.matches(Regex("[A-Za-z0-9_./:]+")) }.orEmpty()
+            resourceName = icon.resourceName.takeIf { it.length <= 255 && BACKUP_RESOURCE.matches(it) }.orEmpty()
         )?.takeIf { it.bitmap.isNotEmpty() || (it.packageName.isNotEmpty() && it.resourceName.isNotEmpty()) }
 
         fun sanitizePrefs(value: LauncherPrefs): LauncherPrefs {
@@ -451,7 +462,7 @@ class LauncherStore(context: Context) {
             columns = value.columns.coerceIn(1, MAX_COLUMNS), rows = value.rows.coerceIn(1, MAX_ROWS),
             iconScale = bounded(value.iconScale, .25f, 3f, 1f), padding = value.padding.coerceIn(0, 256),
             spacing = value.spacing.coerceIn(0, 256), textScale = bounded(value.textScale, .25f, 3f, 1f),
-            intermediateSteps = 0, borderPadding = value.borderPadding.takeIf { it in setOf("Default", "None", "Small", "Large") } ?: "Default"
+            intermediateSteps = 0, borderPadding = value.borderPadding.takeIf { it in BORDER_PADDINGS } ?: "Default"
         )
 
         fun bounded(value: Float, min: Float, max: Float, fallback: Float): Float =
@@ -460,8 +471,12 @@ class LauncherStore(context: Context) {
         fun color(value: String, fallback: String): String = value.trim()
             .takeIf { HEX_COLOR.matches(it) }?.uppercase(Locale.ROOT) ?: fallback
 
-        fun text(value: String, maxLength: Int): String =
-            value.filterNot { it.isISOControl() }.trim().take(maxLength)
+        fun text(value: String, maxLength: Int): String {
+            val cleaned = value.filterNot { it.isISOControl() }.trim()
+            if (cleaned.length <= maxLength) return cleaned
+            val end = if (Character.isSurrogatePair(cleaned[maxLength - 1], cleaned[maxLength])) maxLength - 1 else maxLength
+            return cleaned.substring(0, end)
+        }
 
         fun key(value: String, maxLength: Int = 512): String? = value.trim().takeIf { candidate ->
             candidate.isNotEmpty() && candidate.length <= maxLength && candidate.none { it.isISOControl() }

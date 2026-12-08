@@ -28,13 +28,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -66,7 +70,7 @@ fun WidgetPicker(
                 }.getOrDefault(key)
                 WidgetGroup(key, label, widgets.map { provider ->
                     WidgetChoice(provider, runCatching { provider.loadLabel(context.packageManager) }.getOrDefault(label))
-                })
+                }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label }))
             }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
         }
     }
@@ -84,22 +88,28 @@ fun WidgetPicker(
     var pointer by remember { mutableStateOf(Offset.Zero) }
     var pickerBounds by remember { mutableStateOf(Rect.Zero) }
     val density = LocalDensity.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val feedback = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val active = dragging
-    val candidate = active?.let { provider ->
-        if (canvasBounds.width <= 0 || canvasBounds.height <= 0 || !canvasBounds.contains(pointer)) null else {
-            val span = controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider)
-            span?.let {
-                val column = (((pointer.x - canvasBounds.left) / canvasBounds.width * prefs.columns) - it.columns / 2f)
-                    .roundToInt().coerceIn(0, prefs.columns - it.columns)
-                val row = (((pointer.y - canvasBounds.top) / canvasBounds.height * prefs.rows) - it.rows / 2f)
-                    .roundToInt().coerceIn(0, prefs.rows - it.rows)
-                controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider, it.copy(column = column, row = row, page = page))
-            }
-        }
+    fun placement(provider: AppWidgetProviderInfo, point: Offset, span: WidgetItem?): WidgetItem? {
+        if (span == null || span.columns > prefs.columns || span.rows > prefs.rows ||
+            canvasBounds.width <= 0 || canvasBounds.height <= 0 || !canvasBounds.contains(point)) return null
+        val distance = if (rtl) canvasBounds.right - point.x else point.x - canvasBounds.left
+        val column = (distance / canvasBounds.width * prefs.columns - span.columns / 2f)
+            .roundToInt().coerceIn(0, prefs.columns - span.columns)
+        val row = ((point.y - canvasBounds.top) / canvasBounds.height * prefs.rows - span.rows / 2f)
+            .roundToInt().coerceIn(0, prefs.rows - span.rows)
+        return controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider, span.copy(column = column, row = row, page = page))
     }
-    val latestCandidate by rememberUpdatedState(candidate)
+    val active = dragging
+    val activeSpan = remember(active, controller, page, canvasBounds, prefs, revision) {
+        active?.let { controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, it, WidgetItem(0, page = page)) }
+    }
+    val candidate = active?.let { placement(it, pointer, activeSpan) }
+    val dropPlacement by rememberUpdatedState<(AppWidgetProviderInfo, Offset) -> WidgetItem?> { provider, point ->
+        val span = controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider, WidgetItem(0, page = page))
+        placement(provider, point, span)
+    }
     val latestSelect by rememberUpdatedState(onSelect)
     BackHandler { if (dragging != null) dragging = null else onDismiss() }
 
@@ -136,21 +146,23 @@ fun WidgetPicker(
                     }
                     if (open) {
                         items(widgets, key = { "widget:${it.provider.provider.flattenToString()}" }, contentType = { "widget" }) { (provider, name) ->
-                            var bounds by remember(provider.provider) { mutableStateOf(Rect.Zero) }
-                            val span = controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider)
+                            var origin by remember(provider.provider) { mutableStateOf(Offset.Zero) }
+                            val span = remember(controller, provider, page, canvasBounds, prefs, revision) {
+                                controller.placement(AppWidgetManager.INVALID_APPWIDGET_ID, provider, WidgetItem(0, page = page))
+                            }
                             Surface(Modifier.fillMaxWidth().padding(start = 20.dp, bottom = 6.dp)
-                                .onGloballyPositioned { bounds = it.boundsInRoot() }
+                                .onGloballyPositioned { origin = it.positionInRoot() }
                                 .pointerInput(provider.provider) {
                                     detectDragGesturesAfterLongPress(
                                         onDragStart = { point ->
                                             feedback.performHapticFeedback(HapticFeedbackType.LongPress)
                                             keyboard?.hide()
-                                            pointer = bounds.topLeft + point
+                                            pointer = origin + point
                                             dragging = provider
                                         },
-                                        onDrag = { change, _ -> change.consume(); pointer = bounds.topLeft + change.position },
+                                        onDrag = { change, _ -> change.consume(); pointer = origin + change.position },
                                         onDragEnd = {
-                                            latestCandidate?.let { latestSelect(provider, it) }
+                                            dropPlacement(provider, pointer)?.let { latestSelect(provider, it) }
                                             dragging = null
                                         },
                                         onDragCancel = { dragging = null }
@@ -172,10 +184,11 @@ fun WidgetPicker(
         }
         if (active != null) {
             if (candidate != null) {
+                val column = if (rtl) prefs.columns - candidate.column - candidate.columns else candidate.column
                 val width = with(density) { (canvasBounds.width / prefs.columns * candidate.columns).toDp() }
                 val height = with(density) { (canvasBounds.height / prefs.rows * candidate.rows).toDp() }
-                Surface(Modifier.offset { IntOffset(
-                    (canvasBounds.left - pickerBounds.left + canvasBounds.width / prefs.columns * candidate.column).roundToInt(),
+                Surface(Modifier.absoluteOffset { IntOffset(
+                    (canvasBounds.left - pickerBounds.left + canvasBounds.width / prefs.columns * column).roundToInt(),
                     (canvasBounds.top - pickerBounds.top + canvasBounds.height / prefs.rows * candidate.row).roundToInt()) }
                     .size(width, height), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .75f), shape = MaterialTheme.shapes.medium,
                     border = androidx.compose.foundation.BorderStroke(2.dp, MaterialTheme.colorScheme.primary)) {
@@ -194,15 +207,19 @@ fun WidgetPicker(
 @Composable
 private fun WidgetPreview(provider: AppWidgetProviderInfo, iconOnly: Boolean, modifier: Modifier) {
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(null, provider.provider, iconOnly) {
+    val densityDpi = LocalConfiguration.current.densityDpi
+    val bitmap by produceState<ImageBitmap?>(null, provider, iconOnly, densityDpi) {
+        value = null
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val drawable = if (iconOnly) provider.loadIcon(context, 0)
                     else provider.loadPreviewImage(context, 0) ?: provider.loadIcon(context, 0)
                 drawable?.let {
-                    val width = it.intrinsicWidth.coerceIn(1, 600)
-                    val height = (width.toFloat() * it.intrinsicHeight.coerceAtLeast(1) / it.intrinsicWidth.coerceAtLeast(1))
-                        .roundToInt().coerceIn(1, 600)
+                    val w = it.intrinsicWidth.takeIf { dimension -> dimension > 0 } ?: 96
+                    val h = it.intrinsicHeight.takeIf { dimension -> dimension > 0 } ?: 96
+                    val scale = minOf(1f, 600f / maxOf(w, h))
+                    val width = (w * scale).roundToInt().coerceAtLeast(1)
+                    val height = (h * scale).roundToInt().coerceAtLeast(1)
                     it.toBitmap(width, height).asImageBitmap()
                 }
             }.getOrNull()

@@ -8,10 +8,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.res.Configuration
+import android.database.Cursor
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.Canvas
@@ -38,8 +40,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import java.text.Collator
+import java.time.LocalDate
 import java.util.concurrent.FutureTask
 
 data class AppEntry(
@@ -58,7 +64,8 @@ data class NativeShortcut(
     val id: String,
     val packageName: String,
     val label: String,
-    val user: UserHandle
+    val user: UserHandle,
+    val activity: ComponentName? = null
 )
 
 /** Launcher identities are flattened component names followed by | and the user's serial. */
@@ -71,16 +78,19 @@ class AppsRepository(context: Context) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutableApps = MutableStateFlow<List<AppEntry>>(emptyList())
     val apps: StateFlow<List<AppEntry>> = mutableApps.asStateFlow()
+    @Volatile private var activityInfo = emptyMap<String, LauncherActivityInfo>()
     private val mutableIconRevision = MutableStateFlow(0L)
     val iconRevision: StateFlow<Long> = mutableIconRevision.asStateFlow()
     private val mutableShortcutRevision = MutableStateFlow(0L)
     val shortcutRevision: StateFlow<Long> = mutableShortcutRevision.asStateFlow()
     val badges: StateFlow<Map<String, Int>> = LauncherNotificationService.counts
     private val refreshLock = Any()
+    private val shortcutSync = Mutex()
     private val refreshRequests = Channel<Long>(Channel.CONFLATED)
     private var refreshGeneration = 0L
     private var iconGeneration = 0L
     private var iconConfiguration = Configuration(this.context.resources.configuration)
+    private var iconDate = LocalDate.now()
     @Volatile private var closed = false
     private var callbackRegistered = false
     private var receiverRegistered = false
@@ -110,7 +120,14 @@ class AppsRepository(context: Context) : AutoCloseable {
     }
 
     private val profileReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) = invalidate()
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                    synchronized(refreshLock) { if (!closed && iconDate != LocalDate.now()) invalidateIconsLocked() }
+                }
+                else -> invalidate()
+            }
+        }
     }
 
     init {
@@ -127,7 +144,11 @@ class AppsRepository(context: Context) : AutoCloseable {
                 addAction(Intent.ACTION_MANAGED_PROFILE_REMOVED)
                 addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE)
                 addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE)
+                addAction(Intent.ACTION_MANAGED_PROFILE_UNLOCKED)
                 addAction(Intent.ACTION_USER_UNLOCKED)
+                addAction(Intent.ACTION_DATE_CHANGED)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
             }, ContextCompat.RECEIVER_EXPORTED)
             true
         }.getOrDefault(false)
@@ -146,7 +167,8 @@ class AppsRepository(context: Context) : AutoCloseable {
     fun refresh() {
         synchronized(refreshLock) {
             if (closed) return
-            if (!callbackRegistered || !receiverRegistered || iconConfiguration != context.resources.configuration) {
+            if (!callbackRegistered || !receiverRegistered || iconConfiguration != context.resources.configuration ||
+                iconDate != LocalDate.now()) {
                 invalidateIconsLocked()
             }
             refreshRequests.trySend(++refreshGeneration).getOrThrow()
@@ -156,17 +178,22 @@ class AppsRepository(context: Context) : AutoCloseable {
     private fun invalidateIconsLocked() {
         synchronized(iconMappings) { iconMappings.clear() }
         iconConfiguration = Configuration(context.resources.configuration)
+        iconDate = LocalDate.now()
         imageLoader.clear()
         mutableIconRevision.value = ++iconGeneration
     }
 
     private fun loadApps(generation: Long) {
+        val loadedInfo = mutableMapOf<String, LauncherActivityInfo>()
         val entries = accessibleProfiles().flatMap { user ->
             val serial = runCatching { users.getSerialNumberForUser(user) }.getOrDefault(-1L)
             if (serial < 0) emptyList() else runCatching {
                 launcher.getActivityList(null, user).mapNotNull { info ->
-                    if (info.componentName.packageName == context.packageName) null else AppEntry(
-                        key(info.componentName, serial), info.componentName.packageName,
+                    if (info.componentName.packageName == context.packageName) return@mapNotNull null
+                    val key = key(info.componentName, serial)
+                    loadedInfo[key] = info
+                    AppEntry(
+                        key, info.componentName.packageName,
                         info.label?.toString().orEmpty().ifBlank { info.componentName.packageName },
                         info.componentName, user
                     )
@@ -178,29 +205,34 @@ class AppsRepository(context: Context) : AutoCloseable {
             collator.compare(a.label, b.label).takeIf { it != 0 } ?: a.key.compareTo(b.key)
         }
         synchronized(refreshLock) {
-            if (!closed && generation == refreshGeneration) mutableApps.value = sorted
+            if (!closed && generation == refreshGeneration) {
+                activityInfo = loadedInfo
+                mutableApps.value = sorted
+            }
         }
     }
 
     /** Search all represented apps with one shortcut query per user profile. */
     fun shortcuts(apps: List<AppEntry>, limit: Int = Int.MAX_VALUE): List<NativeShortcut> {
         if (limit <= 0 || !runCatching { launcher.hasShortcutHostPermission() }.getOrDefault(false)) return emptyList()
-        val representatives = apps.distinctBy { it.packageName to it.user }
-        val activities = apps.associateBy { it.component to it.user }
-        val matches = representatives.map { it.user }.distinct().filter(::profileAvailable).flatMap { user ->
+        val representatives = apps.map { it.packageName to it.user }.distinct()
+        val packages = representatives.toSet()
+        val activities = apps.mapTo(hashSetOf()) { it.component to it.user }
+        val matches = representatives.map { it.second }.distinct().filter(::profileAvailable).flatMap { user ->
             runCatching {
                 launcher.getShortcuts(LauncherApps.ShortcutQuery().apply {
                     setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC or
                         LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST or LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED)
                 }, user).orEmpty().filter { shortcut ->
-                    shortcut.isEnabled && (shortcut.isPinned || shortcut.activity == null || (shortcut.activity to user) in activities)
+                    shortcut.isEnabled && (shortcut.`package` to user) in packages &&
+                        (shortcut.isPinned || shortcut.activity == null || (shortcut.activity to user) in activities)
                 }
             }.getOrDefault(emptyList())
         }.groupBy { it.`package` to it.userHandle }
-        return representatives.asSequence().flatMap { app ->
-            matches[app.packageName to app.user].orEmpty().sortedBy { it.rank }.asSequence().map {
+        return representatives.asSequence().flatMap { identity ->
+            matches[identity].orEmpty().sortedBy { it.rank }.asSequence().map {
                 NativeShortcut(it.id, it.`package`,
-                    it.shortLabel?.toString() ?: it.longLabel?.toString() ?: it.id, it.userHandle)
+                    it.shortLabel?.toString() ?: it.longLabel?.toString() ?: it.id, it.userHandle, it.activity)
             }
         }.distinctBy { Triple(it.packageName, it.id, it.user) }.take(limit).toList()
     }
@@ -260,12 +292,11 @@ class AppsRepository(context: Context) : AutoCloseable {
             if (!launcher.hasShortcutHostPermission()) return emptyList()
             launcher.getShortcuts(LauncherApps.ShortcutQuery().apply {
                 setPackage(app.packageName)
-                setActivity(app.component)
                 setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC or
                     LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST or LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED)
-            }, app.user).orEmpty().filter { it.isEnabled }.sortedBy { it.rank }.map {
+            }, app.user).orEmpty().filter { it.isEnabled && (it.activity == null || it.activity == app.component) }.sortedBy { it.rank }.map {
                 NativeShortcut(it.id, it.`package`,
-                    it.shortLabel?.toString() ?: it.longLabel?.toString() ?: it.id, it.userHandle)
+                    it.shortLabel?.toString() ?: it.longLabel?.toString() ?: it.id, it.userHandle, it.activity)
             }
         }.getOrDefault(emptyList())
     }
@@ -275,36 +306,43 @@ class AppsRepository(context: Context) : AutoCloseable {
             SystemActions.error(context, "Unlock this shortcut's profile first.")
             return false
         }
-        return runCatching {
-            launcher.startShortcut(shortcut.packageName, shortcut.id, null, null, shortcut.user)
-            mutableApps.value.firstOrNull { it.packageName == shortcut.packageName && it.user == shortcut.user }
-                ?.let { onShortcutLaunched?.invoke(it.key) }
-            true
-        }.getOrElse {
+        if (runCatching { launcher.startShortcut(shortcut.packageName, shortcut.id, null, null, shortcut.user) }.isFailure) {
             SystemActions.error(context, "This shortcut is no longer available.")
-            false
+            return false
         }
+        mutableApps.value.firstOrNull { it.packageName == shortcut.packageName && it.user == shortcut.user }
+            ?.let { app -> runCatching { onShortcutLaunched?.invoke(app.key) } }
+        return true
     }
 
-    fun syncShortcutPins(shortcuts: List<dev.liteluncher.data.PinnedShortcut>): Boolean = runCatching {
+    suspend fun syncShortcutPins(shortcuts: List<dev.liteluncher.data.PinnedShortcut>): Boolean = withContext(Dispatchers.IO) {
+        shortcutSync.withLock { reconcileShortcutPins(shortcuts) }
+    }
+
+    private fun reconcileShortcutPins(shortcuts: List<dev.liteluncher.data.PinnedShortcut>): Boolean = runCatching {
         check(launcher.hasShortcutHostPermission())
         var allSucceeded = true
+        val byUser = shortcuts.groupBy { it.userSerial }
         accessibleProfiles().forEach { user ->
             val serial = users.getSerialNumberForUser(user)
-            val desired = shortcuts.filter { it.userSerial == serial }.groupBy { it.packageName }
+            if (serial < 0) {
+                allSucceeded = false
+                return@forEach
+            }
+            val desired = byUser[serial].orEmpty().groupBy({ it.packageName }, { it.id })
             val existing = runCatching {
                 launcher.getShortcuts(LauncherApps.ShortcutQuery().apply {
                     setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED)
-                }, user).orEmpty().map { it.`package` }
+                }, user).orEmpty().groupBy({ it.`package` }, { it.id })
             }.getOrElse {
                 allSucceeded = false
-                emptyList()
+                return@forEach
             }
-            (existing + desired.keys).distinct().forEach { pkg ->
-                runCatching {
-                    launcher.pinShortcuts(pkg, desired[pkg].orEmpty().map { it.id }.distinct(), user)
-                }.onFailure {
-                    allSucceeded = false
+            for (pkg in existing.keys + desired.keys) {
+                val ids = desired[pkg].orEmpty().toSet()
+                if (ids != existing[pkg].orEmpty().toSet()) {
+                    runCatching { launcher.pinShortcuts(pkg, ids.toList(), user) }
+                        .onFailure { allSucceeded = false }
                 }
             }
         }
@@ -321,19 +359,34 @@ class AppsRepository(context: Context) : AutoCloseable {
             ContactsContract.Contacts.CONTENT_FILTER_URI, Uri.encode(query.trim()))
         return runCatching {
             val result = mutableListOf<ContactEntry>()
-            context.contentResolver.query(uri, arrayOf(ContactsContract.Contacts._ID,
-                ContactsContract.Contacts.DISPLAY_NAME_PRIMARY, ContactsContract.Contacts.LOOKUP_KEY),
+            context.contentResolver.query(uri, CONTACT_COLUMNS,
                 null, null, "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} COLLATE LOCALIZED ASC")?.use { cursor ->
                 while (result.size < limit && cursor.moveToNext()) {
-                    val id = cursor.getLong(0)
-                    val name = cursor.getString(1).orEmpty().ifBlank { "Unnamed contact" }
-                    val lookup = cursor.getString(2) ?: continue
-                    val lookupUri = ContactsContract.Contacts.getLookupUri(id, lookup) ?: continue
-                    result += ContactEntry(id.toString(), name, lookupUri.toString())
+                    readContact(cursor)?.let(result::add)
                 }
             }
             result
         }.getOrDefault(emptyList())
+    }
+
+    internal fun pinnedContacts(references: List<String>): List<Pair<String, ContactEntry>> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return emptyList()
+        return references.mapNotNull { reference ->
+            val contact = runCatching {
+                context.contentResolver.query(Uri.parse(reference), CONTACT_COLUMNS, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) readContact(cursor) else null
+                }
+            }.getOrNull()
+            contact?.let { reference to it }
+        }
+    }
+
+    private fun readContact(cursor: Cursor): ContactEntry? {
+        val id = cursor.getLong(0)
+        val name = cursor.getString(1).orEmpty().ifBlank { "Unnamed contact" }
+        val lookup = cursor.getString(2) ?: return null
+        val url = ContactsContract.Contacts.getLookupUri(id, lookup) ?: return null
+        return ContactEntry(id.toString(), name, url.toString())
     }
 
     /** Foreground milliseconds during the last seven days. Android only exposes this user's usage. */
@@ -379,21 +432,21 @@ class AppsRepository(context: Context) : AutoCloseable {
                 val packInfo = try {
                     mappingTask.run()
                     mappingTask.get()
-                } catch (e: Exception) {
-                    synchronized(iconMappings) { iconMappings.remove(iconPack) }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@runCatching null
+                } catch (_: java.util.concurrent.ExecutionException) {
+                    synchronized(iconMappings) {
+                        if (iconMappings[iconPack] === mappingTask) iconMappings.remove(iconPack)
+                    }
                     null
                 }
                 val mapping = packInfo?.mappings.orEmpty()
                 val name = mapping[app.component.flattenToString()]
-                    ?: mapping[app.component.flattenToShortString()]
                 val id = name?.let { resources.getIdentifier(it.substringAfterLast('/'), "drawable", iconPack) } ?: 0
                 if (id != 0) resources.getDrawable(id, null).let { if (badged) packages.getUserBadgedIcon(it, app.user) else it }
                 else if (packInfo != null && (packInfo.iconBack != null || packInfo.iconMask != null || packInfo.iconUpon != null)) {
-                    val baseDrawable = runCatching {
-                        launcher.getActivityList(app.packageName, app.user)
-                            .firstOrNull { it.componentName == app.component }
-                            ?.let { if (badged) it.getBadgedIcon(context.resources.displayMetrics.densityDpi) else it.getIcon(context.resources.displayMetrics.densityDpi) }
-                    }.getOrNull()
+                    val baseDrawable = activityIcon(app, badged = false)
                     val backId = packInfo.iconBack?.let { resources.getIdentifier(it.substringAfterLast('/'), "drawable", iconPack) } ?: 0
                     val maskId = packInfo.iconMask?.let { resources.getIdentifier(it.substringAfterLast('/'), "drawable", iconPack) } ?: 0
                     val uponId = packInfo.iconUpon?.let { resources.getIdentifier(it.substringAfterLast('/'), "drawable", iconPack) } ?: 0
@@ -424,18 +477,22 @@ class AppsRepository(context: Context) : AutoCloseable {
                             setBounds(0, 0, size, size)
                             draw(canvas)
                         }
-                        BitmapDrawable(context.resources, bmp)
+                        val result = BitmapDrawable(context.resources, bmp)
+                        if (badged) packages.getUserBadgedIcon(result, app.user) else result
                     } else null
                 } else null
             }.getOrNull()
             if (themed != null) return themed
         }
-        return runCatching {
-            launcher.getActivityList(app.packageName, app.user)
-                .firstOrNull { it.componentName == app.component }
-                ?.let { if (badged) it.getBadgedIcon(context.resources.displayMetrics.densityDpi) else it.getIcon(context.resources.displayMetrics.densityDpi) }
-        }.getOrNull()
+        return activityIcon(app, badged)
     }
+
+    private fun activityIcon(app: AppEntry, badged: Boolean): Drawable? = runCatching {
+        val info = activityInfo[app.key] ?: launcher.getActivityList(app.packageName, app.user)
+            .firstOrNull { it.componentName == app.component }
+        val density = context.resources.displayMetrics.densityDpi
+        if (badged) info?.getBadgedIcon(density) else info?.getIcon(density)
+    }.getOrNull()
 
     fun iconPacks(): List<Pair<String, String>> = listOf(
         "org.adw.launcher.THEMES",
@@ -446,7 +503,7 @@ class AppsRepository(context: Context) : AutoCloseable {
         "com.anddoes.launcher.THEME"
     ).flatMap { action -> runCatching {
             @Suppress("DEPRECATION")
-            packages.queryIntentActivities(Intent(action), PackageManager.GET_META_DATA)
+            packages.queryIntentActivities(Intent(action), 0)
                 .map { it.activityInfo.packageName to it.loadLabel(packages).toString() }
         }.getOrDefault(emptyList()) }.distinctBy { it.first }.sortedBy { it.second.lowercase() }
 
@@ -455,6 +512,8 @@ class AppsRepository(context: Context) : AutoCloseable {
         val xmlId = resources.getIdentifier("appfilter", "xml", packageName)
         fun parse(parser: XmlPullParser): IconPackInfo {
             val result = mutableMapOf<String, String>()
+            val calendarIcons = mutableMapOf<String, String>()
+            val day = LocalDate.now().dayOfMonth
             var iconBack: String? = null
             var iconMask: String? = null
             var iconUpon: String? = null
@@ -468,7 +527,6 @@ class AppsRepository(context: Context) : AutoCloseable {
                             val component = ComponentName.unflattenFromString(raw.removePrefix("ComponentInfo{").removeSuffix("}"))
                             if (component != null && drawable.isNotBlank()) {
                                 result[component.flattenToString()] = drawable
-                                result[component.flattenToShortString()] = drawable
                             }
                         }
                         "calendar" -> {
@@ -476,25 +534,24 @@ class AppsRepository(context: Context) : AutoCloseable {
                             val prefix = parser.getAttributeValue(null, "prefix").orEmpty()
                             val component = ComponentName.unflattenFromString(raw.removePrefix("ComponentInfo{").removeSuffix("}"))
                             if (component != null && prefix.isNotBlank()) {
-                                val day = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_MONTH)
                                 val candidate = "$prefix$day"
                                 val id = resources.getIdentifier(candidate, "drawable", packageName)
                                 val drawable = if (id != 0) candidate else parser.getAttributeValue(null, "drawable").orEmpty()
                                 if (drawable.isNotBlank()) {
-                                    result[component.flattenToString()] = drawable
-                                    result[component.flattenToShortString()] = drawable
+                                    calendarIcons[component.flattenToString()] = drawable
                                 }
                             }
                         }
                         "iconback" -> if (iconBack == null) iconBack = parser.getAttributeValue(null, "img1")
                         "iconmask" -> if (iconMask == null) iconMask = parser.getAttributeValue(null, "img1")
                         "iconupon" -> if (iconUpon == null) iconUpon = parser.getAttributeValue(null, "img1")
-                        "scale" -> scale = parser.getAttributeValue(null, "factor")?.toFloatOrNull() ?: scale
+                        "scale" -> scale = parser.getAttributeValue(null, "factor")?.toFloatOrNull()
+                            ?.takeIf { it.isFinite() } ?: scale
                     }
                 }
                 parser.next()
             }
-            return IconPackInfo(result, iconBack, iconMask, iconUpon, scale)
+            return IconPackInfo(result.apply { putAll(calendarIcons) }, iconBack, iconMask, iconUpon, scale)
         }
         return if (xmlId != 0) resources.getXml(xmlId).use(::parse) else {
             resources.assets.open("appfilter.xml").use { stream ->
@@ -516,6 +573,10 @@ class AppsRepository(context: Context) : AutoCloseable {
     }
 
     companion object {
+        private val CONTACT_COLUMNS = arrayOf(
+            ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
+            ContactsContract.Contacts.LOOKUP_KEY
+        )
         fun key(component: ComponentName, userSerial: Long): String = "${component.flattenToString()}|$userSerial"
     }
 }

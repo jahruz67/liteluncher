@@ -15,6 +15,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
@@ -65,6 +66,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.liteluncher.data.*
 import dev.liteluncher.platform.*
 import dev.liteluncher.ui.CompactAlertDialog as AlertDialog
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val MenuBackground: Color @Composable get() = MaterialTheme.colorScheme.surfaceContainerHigh
 private val MenuText: Color @Composable get() = MaterialTheme.colorScheme.onSurface
@@ -82,7 +86,11 @@ fun AppContextMenu(
     source: Screen = Screen.HOME,
     fromDock: Boolean = false,
     folderId: String? = null,
-    onRemove: () -> Unit = {}
+    onRemove: () -> Unit = {},
+    onPin: (LayoutArea) -> Unit = {},
+    onChangeVisibility: () -> Unit = {},
+    onLaunchShortcut: (NativeShortcut) -> Unit = {},
+    onPinShortcut: (NativeShortcut) -> Unit = {}
 ) {
     val removable = when {
         folderId != null -> state.folders.any { it.id == folderId && app.key in it.apps } && !state.folderLocked(folderId)
@@ -91,6 +99,10 @@ fun AppContextMenu(
         source == Screen.HOME -> app.key in state.homeApps && !state.prefs.home.preventChanges
         source == Screen.FAVORITES -> true
         else -> false
+    }
+    val shortcutRevision by repository.shortcutRevision.collectAsStateWithLifecycle()
+    val shortcuts by produceState(emptyList<NativeShortcut>(), app.key, shortcutRevision) {
+        value = withContext(Dispatchers.IO) { repository.shortcuts(app) }
     }
 
     AnchoredIconMenu(anchor, onDismiss) {
@@ -104,10 +116,37 @@ fun AppContextMenu(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 ActionRowItem("Edit", Icons.Default.Edit, onEdit)
                 ActionRowItem("App Info", Icons.Outlined.Info, { repository.appInfo(app); onDismiss() })
+                for (area in LayoutArea.entries) {
+                    if (app.key !in state.layoutApps(area)) {
+                        ActionRowItem("Pin to ${area.title}", Icons.Rounded.PushPin, { onPin(area); onDismiss() },
+                            enabled = !state.layoutLocked(area))
+                    }
+                }
+                val hidden = app.key in state.hiddenApps
+                ActionRowItem(if (hidden) "Unhide app" else "Hide app",
+                    if (hidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff, { onChangeVisibility(); onDismiss() })
                 when {
                     folderId != null || fromDock -> ActionRowItem("Remove", Icons.Default.Close, onRemove, enabled = removable)
                     source == Screen.APPS -> ActionRowItem("Uninstall", Icons.Rounded.DeleteOutline, { repository.uninstall(app); onDismiss() })
                     source != Screen.SEARCH -> ActionRowItem("Remove", Icons.Default.Close, onRemove, enabled = removable)
+                }
+                if (shortcuts.isNotEmpty()) HorizontalDivider()
+                shortcuts.forEach { shortcut ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            ActionRowItem(shortcut.label, Icons.AutoMirrored.Rounded.Shortcut, {
+                                onLaunchShortcut(shortcut)
+                                onDismiss()
+                            })
+                        }
+                        val serial = app.key.substringAfterLast('|').toLongOrNull()
+                        val pinned = state.shortcuts.any { it.container == "home" && it.packageName == shortcut.packageName &&
+                            it.id == shortcut.id && it.userSerial == serial }
+                        IconButton(onClick = { onPinShortcut(shortcut); onDismiss() },
+                            enabled = !pinned && !state.prefs.home.preventChanges) {
+                            Icon(Icons.Rounded.PushPin, "Pin ${shortcut.label} to Home")
+                        }
+                    }
                 }
             }
         }
@@ -205,54 +244,73 @@ private fun ActionRowItem(label: String, icon: androidx.compose.ui.graphics.vect
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun EditAppDialog(app: AppEntry, state: LauncherState, update: ((LauncherState) -> LauncherState) -> Unit, onDismiss: () -> Unit) {
+fun EditAppDialog(app: AppEntry, state: LauncherState, update: suspend ((LauncherState) -> LauncherState) -> Result<LauncherState>, onDismiss: () -> Unit) {
     var label by rememberSaveable(app.key) { mutableStateOf(state.overrides[app.key]?.label?.ifBlank { app.label } ?: app.label) }
     var iconUri by rememberSaveable(app.key) { mutableStateOf(state.overrides[app.key]?.iconUri.orEmpty()) }
     var useBackup by rememberSaveable(app.key) { mutableStateOf(true) }
     val backupIcon = state.overrides[app.key]?.backupIcon.takeIf { useBackup }
     var shape by rememberSaveable(app.key) { mutableStateOf(state.overrides[app.key]?.shape) }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    val dismiss = { if (!saving) onDismiss() }
     val pickIcon = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             iconUri = uri.toString()
             useBackup = false
         }
     }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Edit application") }, text = {
+    AlertDialog(onDismissRequest = dismiss, title = { Text("Edit application") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(label, { label = it.take(80) }, label = { Text("Display name") }, singleLine = true)
+            OutlinedTextField(label, { label = it }, label = { Text("Display name") }, singleLine = true, enabled = !saving,
+                isError = label.length > 128, supportingText = if (label.length > 128) ({ Text("Use at most 128 characters") }) else null)
             Text("Custom App Icon & Masking Shape", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedButton(onClick = { pickIcon.launch(arrayOf("image/*")) }, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = {
+                runCatching { pickIcon.launch(arrayOf("image/*")) }
+                    .onFailure { SystemActions.error(context, "This device has no document picker for choosing an icon.") }
+            }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.Image, null)
                 Text("  Choose icon image")
             }
             if (iconUri.isNotBlank() || backupIcon != null) TextButton(onClick = { iconUri = ""; useBackup = false }) { Text("Use default icon") }
 
             Text("Icon Shape", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Column {
-                IconShape.entries.chunked(3).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { row.forEach { s ->
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                IconShape.entries.forEach { s ->
                     FilterChip(
                         selected = shape == s,
                         onClick = { shape = s },
-                        label = { Text(s.name.take(4)) }
+                        enabled = !saving,
+                        label = { Text(s.name.lowercase().replace('_', ' ').replaceFirstChar(Char::uppercaseChar)) }
                     )
-                } } }
+                }
             }
             FilterChip(selected = shape == null, onClick = { shape = null }, label = { Text("Follow global shape") })
         }
     }, confirmButton = {
         TextButton(onClick = {
-            if (iconUri.startsWith("content://") && runCatching {
+            val oldUri = state.overrides[app.key]?.iconUri.orEmpty()
+            if (iconUri != oldUri && iconUri.startsWith("content://") && runCatching {
                 context.contentResolver.takePersistableUriPermission(android.net.Uri.parse(iconUri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }.isFailure) {
                 SystemActions.error(context, "Cannot retain access to this image. Choose another image.")
                 return@TextButton
             }
-            update { it.copy(overrides = it.overrides + (app.key to AppOverride(label.trim().takeIf { name -> name != app.label }.orEmpty(), iconUri, shape, backupIcon))) }
-            onDismiss()
-        }) { Text("Save") }
-    }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+            val override = AppOverride(label.trim().takeIf { name -> name != app.label }.orEmpty(), iconUri, shape, backupIcon)
+            saving = true
+            scope.launch {
+                update { current ->
+                    val overrides = if (override == AppOverride()) current.overrides - app.key
+                        else current.overrides + (app.key to override)
+                    current.copy(overrides = overrides)
+                }.onSuccess { onDismiss() }
+                    .onFailure { SystemActions.error(context, it.message ?: "The app changes could not be saved.") }
+                saving = false
+            }
+        }, enabled = !saving && label.length <= 128) { Text("Save") }
+    }, dismissButton = { TextButton(onClick = dismiss, enabled = !saving) { Text("Cancel") } })
 }
 
 
@@ -268,10 +326,7 @@ fun FolderOverlay(
     onDismiss: () -> Unit
 ) {
     val folderBadges by LauncherNotificationService.counts.collectAsStateWithLifecycle()
-    val members = remember(folder.apps, apps) {
-        val byKey = apps.associateBy { it.key }
-        folder.apps.mapNotNull(byKey::get)
-    }
+    val keys = remember(state, folder.id) { state.workspaceKeys("folder:${folder.id}") }
     val stack = fromDock && state.prefs.dock.folderStack
     val drag = LocalAppDrag.current
     var bounds by remember(folder.id) { mutableStateOf(Rect.Zero) }
@@ -292,7 +347,6 @@ fun FolderOverlay(
     // Keep the source composed until release so its pointer handler continues the drag.
     Box(Modifier.fillMaxSize().alpha(if (draggingOutside) 0f else 1f).background(ColorForOverlay).imePadding().clickable(onClick = onDismiss)) {
         if (!stack) {
-            val keys = state.workspaceKeys("folder:${folder.id}")
             Surface(Modifier.align(Alignment.Center).padding(16.dp).widthIn(max = 360.dp)
                 .onGloballyPositioned { bounds = it.boundsInRoot() }.appDropTarget(AppDropTarget.Folder(folder.id), 4).clickable {},
                 color = background, contentColor = folderContent, shape = RoundedCornerShape(28.dp)) {
@@ -311,27 +365,26 @@ fun FolderOverlay(
                     }
                 }
             }
-        } else if (stack) {
+        } else {
             val left = state.prefs.dock.side == "Left"
-            Column(
+            LazyColumn(
                 Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd)
                     .padding(start = if (left) 88.dp else 16.dp, end = if (left) 16.dp else 88.dp)
                     .widthIn(max = 260.dp).heightIn(max = 460.dp)
                     .onGloballyPositioned { bounds = it.boundsInRoot() }
-                    .appDropTarget(AppDropTarget.Folder(folder.id), 4).verticalScroll(rememberScrollState()),
+                    .appDropTarget(AppDropTarget.Folder(folder.id), 4),
                 horizontalAlignment = if (left) Alignment.Start else Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
+                item { Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(bottom = 4.dp)
                 ) {
                     EditableFolderName(folder, state, actions, Modifier.padding(horizontal = 12.dp), 12.sp)
-                }
-                val keys = state.workspaceKeys("folder:${folder.id}")
-                keys.forEachIndexed { index, entryKey ->
+                } }
+                itemsIndexed(keys, key = { _, entryKey -> entryKey }) { index, entryKey ->
                     val fan = (kotlin.math.sin((index.toFloat() / (keys.size - 1).coerceAtLeast(1)) * Math.PI) * 24).toInt()
                     Surface(
                         color = background,
@@ -346,30 +399,6 @@ fun FolderOverlay(
                     }
                 }
             }
-        } else {
-            Surface(
-                Modifier.align(Alignment.Center).padding(24.dp).widthIn(max = 360.dp)
-                    .onGloballyPositioned { bounds = it.boundsInRoot() }.appDropTarget(AppDropTarget.Folder(folder.id), 4).clickable {},
-                color = background,
-                contentColor = folderContent,
-                shape = RoundedCornerShape(28.dp),
-                border = BorderStroke(1.dp, Color(0x22FFFFFF))
-            ) {
-                Column(Modifier.padding(14.dp)) {
-                    EditableFolderName(folder, state, actions, color = folderContent)
-                    LazyColumn(Modifier.heightIn(max = 410.dp)) {
-                        items(members.chunked(3)) { row ->
-                            Row(Modifier.fillMaxWidth()) {
-                                row.forEach { app ->
-                                    AppTile(app, repository, state, state.prefs.home.copy(columns = 3), folderBadges[app.badgeKey] ?: 0, { actions.launch(app); onDismiss() }, { actions.menu(app) }, Modifier.weight(1f),
-                                        draggable = !state.folderLocked(folder.id), dragFolderId = folder.id)
-                                }
-                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -380,17 +409,31 @@ private fun EditableFolderName(
     modifier: Modifier = Modifier, fontSize: TextUnit = 20.sp, color: Color = LocalContentColor.current
 ) {
     var name by rememberSaveable(folder.id) { mutableStateOf(folder.name) }
+    var edited by rememberSaveable(folder.id) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val commitName by rememberUpdatedState<() -> Unit> {
+        if (edited) {
+            val savedName = name.trim()
+            name = savedName
+            edited = false
+            if (savedName != folder.name) {
+                actions.update { current ->
+                    if (current.folderLocked(folder.id)) current else current.copy(folders = current.folders.map {
+                        if (it.id == folder.id) it.copy(name = savedName) else it
+                    })
+                }
+            }
+        }
+    }
+    LaunchedEffect(folder.name) { if (!edited) name = folder.name }
+    DisposableEffect(folder.id) { onDispose { commitName() } }
     BasicTextField(
         value = name,
         onValueChange = { value ->
-            name = value.take(128)
-            val savedName = name.trim()
-            actions.update { current ->
-                if (current.folderLocked(folder.id)) current else current.copy(folders = current.folders.map {
-                    if (it.id == folder.id) it.copy(name = savedName) else it
-                })
+            if (value.length <= 128) {
+                name = value
+                edited = true
             }
         },
         enabled = !state.folderLocked(folder.id),
@@ -398,9 +441,9 @@ private fun EditableFolderName(
         textStyle = LocalTextStyle.current.copy(fontSize = fontSize, color = color),
         cursorBrush = SolidColor(color),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { focus.clearFocus(); keyboard?.hide() }),
+        keyboardActions = KeyboardActions(onDone = { commitName(); focus.clearFocus(); keyboard?.hide() }),
         modifier = modifier.fillMaxWidth().onFocusChanged {
-            if (!it.isFocused) name = name.trim()
+            if (!it.isFocused) commitName()
         }.padding(vertical = 8.dp).semantics { contentDescription = "Folder name" }
     )
 }

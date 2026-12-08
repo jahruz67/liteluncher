@@ -9,10 +9,10 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
+import kotlin.math.ln1p
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.math.tan
 
 data class SettingsTarget(val title: String, val action: String)
@@ -22,6 +22,7 @@ object SearchEngine {
     private const val MAX_DEPTH = 48
     private const val MAX_OPERATIONS = 512
     private const val MAX_QUERY_LENGTH = 4_096
+    private const val QUERY_PLACEHOLDER = "{query}"
     internal const val DEFAULT_CUSTOM_URL = "https://www.google.com/search?q={query}"
 
     /** Angles are in radians; log is base 10, ln is the natural logarithm. */
@@ -55,7 +56,7 @@ object SearchEngine {
             WebEngine.STARTPAGE -> "https://www.startpage.com/sp/search?query={query}"
             WebEngine.CUSTOM -> validCustomUrl(prefs.customUrl) ?: DEFAULT_CUSTOM_URL
         }
-        return template.replace("{query}", encoded)
+        return template.replace(QUERY_PLACEHOLDER, encoded)
     }
 
     fun playStoreUrl(query: String): String =
@@ -93,13 +94,21 @@ object SearchEngine {
 
     internal fun validCustomUrl(value: String): String? {
         val template = value.trim()
-        if (template.length !in 1..2_048 || !template.contains("{query}")) return null
+        if (template.length !in 1..2_048) return null
         if (template.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return null
-        if (template.windowed("{query}".length).count { it == "{query}" } > 4) return null
+        val firstPlaceholder = template.indexOf(QUERY_PLACEHOLDER)
+        if (firstPlaceholder < 0) return null
+        var placeholder = firstPlaceholder
+        repeat(4) {
+            if (placeholder >= 0) {
+                placeholder = template.indexOf(QUERY_PLACEHOLDER, placeholder + QUERY_PLACEHOLDER.length)
+            }
+        }
+        if (placeholder >= 0) return null
         return try {
-            val uri = URI(template.replace("{query}", "liteluncherquery"))
+            val uri = URI(template.replace(QUERY_PLACEHOLDER, "liteluncherquery"))
             val scheme = uri.scheme?.lowercase(Locale.ROOT)
-            if (scheme !in setOf("http", "https") ||
+            if ((scheme != "http" && scheme != "https") ||
                 uri.host.isNullOrBlank() || uri.rawUserInfo != null || uri.port !in -1..65_535
             ) return null
             if (listOf(uri.path, uri.query, uri.fragment).any { part ->
@@ -110,7 +119,7 @@ object SearchEngine {
             if (authorityStart < 0) return null
             val authorityEnd = template.indexOfAny(charArrayOf('/', '?', '#'), authorityStart + 3)
                 .let { if (it < 0) template.length else it }
-            if (template.substring(0, authorityEnd).contains("{query}")) null
+            if (firstPlaceholder < authorityEnd) null
             else scheme + template.substring(template.indexOf(':'))
         } catch (_: IllegalArgumentException) {
             null
@@ -119,8 +128,16 @@ object SearchEngine {
         }
     }
 
+    internal fun limitQuery(query: String): String {
+        if (query.length <= MAX_QUERY_LENGTH) return query
+        val end = if (Character.isSurrogatePair(query[MAX_QUERY_LENGTH - 1], query[MAX_QUERY_LENGTH])) {
+            MAX_QUERY_LENGTH - 1
+        } else MAX_QUERY_LENGTH
+        return query.substring(0, end)
+    }
+
     private fun encodeQuery(query: String): String =
-        URLEncoder.encode(query.trim().take(MAX_QUERY_LENGTH), "UTF-8").replace("+", "%20")
+        URLEncoder.encode(limitQuery(query.trim()), "UTF-8").replace("+", "%20")
 
     private class Parser(private val source: String) {
         private var position = 0
@@ -197,6 +214,9 @@ object SearchEngine {
 
         private fun bigDecimalLog10(value: BigDecimal): Double {
             require(value.signum() > 0)
+            if (value >= HALF && value <= THREE_HALVES) {
+                return ln1p(value.subtract(BigDecimal.ONE).toDouble()) / ln(10.0)
+            }
             val stripped = value.stripTrailingZeros()
             val e = stripped.precision() - stripped.scale() - 1
             val m = stripped.scaleByPowerOfTen(-e).toDouble()
@@ -205,24 +225,27 @@ object SearchEngine {
 
         private fun power(): BigDecimal {
             val base = primary()
-            return if (consume('^')) {
-                operation()
-                val exponent = unary()
-                val integer = runCatching { exponent.intValueExact() }.getOrNull()
-                if (integer != null && integer in -1024..1024) {
-                    val absInt = kotlin.math.abs(integer)
-                    val outputScale = base.scale().toLong() * integer
-                    require(base.precision() * absInt <= 4096 && outputScale in -4096..4096) { "Exponentiation exceeds size limit" }
-                    if (integer >= 0) finite(base.pow(integer, MathContext.DECIMAL128))
-                    else finite(BigDecimal.ONE.divide(base.pow(-integer, MathContext.DECIMAL128), MathContext.DECIMAL128))
-                } else if (base.signum() > 0) {
-                    val log10Result = exponent.toDouble() * bigDecimalLog10(base)
-                    require(log10Result.isFinite() && log10Result in -4096.0..4096.0) { "Power result exceeds size limit" }
-                    val scale = floor(log10Result).toInt()
-                    val mantissa = 10.0.pow(log10Result - scale)
-                    finite(BigDecimal.valueOf(mantissa).scaleByPowerOfTen(scale))
-                } else approximate(base.toDouble().pow(exponent.toDouble()))
-            } else base
+            if (!consume('^')) return base
+            operation()
+            val exponent = unary().stripTrailingZeros()
+            if (exponent.signum() == 0) return BigDecimal.ONE
+            if (base.signum() == 0) {
+                require(exponent.signum() > 0)
+                return BigDecimal.ZERO
+            }
+            if (exponent.scale() <= 0 && exponent >= MIN_DECIMAL_POWER && exponent <= MAX_DECIMAL_POWER) {
+                return finite(base.pow(exponent.toInt(), MathContext.DECIMAL128).stripTrailingZeros())
+            }
+            val negative = base.signum() < 0
+            if (negative) require(exponent.scale() <= 0)
+            val odd = negative && exponent.scale() == 0 && exponent.unscaledValue().testBit(0)
+            val magnitude = base.abs()
+            if (magnitude.compareTo(BigDecimal.ONE) == 0) return if (odd) -BigDecimal.ONE else BigDecimal.ONE
+            val log10Result = exponent.toDouble() * bigDecimalLog10(magnitude)
+            require(log10Result.isFinite() && log10Result in -4096.0..4096.0) { "Power result exceeds size limit" }
+            val scale = floor(log10Result).toInt()
+            val mantissa = BigDecimal.valueOf(10.0.pow(log10Result - scale))
+            return finite((if (odd) -mantissa else mantissa).scaleByPowerOfTen(scale).stripTrailingZeros())
         }
 
         private fun primary(): BigDecimal {
@@ -242,25 +265,24 @@ object SearchEngine {
                     "sqrt", "abs", "sin", "cos", "tan", "log", "ln" -> {
                         require(consume('('))
                         val decimalArgument = sum()
-                        val argument = decimalArgument.toDouble()
                         require(consume(')'))
                         operation()
                         if (name == "abs") return decimalArgument.abs()
                         if (name == "sqrt") return finite(bigDecimalSqrt(decimalArgument))
                         if (name == "log") return approximate(bigDecimalLog10(decimalArgument))
                         if (name == "ln") return approximate(bigDecimalLog10(decimalArgument) * ln(10.0))
+                        if ((name == "sin" || name == "tan") && decimalArgument.abs() <= SMALL_ANGLE) {
+                            return decimalArgument.round(MathContext.DECIMAL128)
+                        }
+                        val argument = decimalArgument.toDouble()
                         approximate(when (name) {
-                            "sqrt" -> sqrt(argument)
-                            "abs" -> abs(argument)
                             "sin" -> sin(argument)
                             "cos" -> cos(argument)
-                            "tan" -> {
+                            else -> {
                                 // Floating point cos(pi / 2) is tiny rather than exactly zero.
                                 require(abs(cos(argument)) > 1e-15)
                                 tan(argument)
                             }
-                            "log" -> log10(argument)
-                            else -> ln(argument)
                         })
                     }
                     else -> throw IllegalArgumentException("Unknown function or constant")
@@ -308,6 +330,14 @@ object SearchEngine {
         private inline fun nested(block: () -> BigDecimal): BigDecimal {
             require(++depth <= MAX_DEPTH)
             return try { block() } finally { depth-- }
+        }
+
+        private companion object {
+            val HALF = BigDecimal("0.5")
+            val THREE_HALVES = BigDecimal("1.5")
+            val MIN_DECIMAL_POWER = BigDecimal("-999999999")
+            val MAX_DECIMAL_POWER = BigDecimal("999999999")
+            val SMALL_ANGLE = BigDecimal("1e-17")
         }
     }
 }

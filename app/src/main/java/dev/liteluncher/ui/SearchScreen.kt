@@ -71,7 +71,7 @@ fun LauncherSearchField(
             Text(placeholder, color = foreground.copy(alpha = .65f), fontSize = 14.sp, modifier = Modifier.weight(1f))
         } else BasicTextField(
             value = query,
-            onValueChange = { onQuery(it.take(512)) },
+            onValueChange = { onQuery(SearchEngine.limitQuery(it)) },
             modifier = Modifier.weight(1f).then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             singleLine = true,
             textStyle = LocalTextStyle.current.copy(color = foreground, fontSize = 14.sp),
@@ -97,7 +97,8 @@ fun LauncherSearchField(
 @Composable
 fun SearchScreen(
     state: LauncherState, apps: List<AppEntry>, repository: AppsRepository, badges: Map<String, Int>,
-    permissionSignal: Int, query: String, onQuery: (String) -> Unit, onVoice: () -> Unit, actions: WorkspaceActions
+    permissionSignal: Int, query: String, onQuery: (String) -> Unit, onVoice: () -> Unit, actions: WorkspaceActions,
+    active: Boolean = true
 ) {
     val prefs = state.prefs.search
     val appRowPrefs = prefs.grid.copy(labels = true, iconScale = prefs.grid.iconScale * 1.2f)
@@ -107,28 +108,41 @@ fun SearchScreen(
     val focus = remember { FocusRequester() }
     val search = query.trim()
     val latestQuery = remember { mutableStateOf(search) }
+    var submittedQuery by remember { mutableStateOf<String?>(null) }
     SideEffect { latestQuery.value = search }
 
     val resultLimit = prefs.grid.rows * prefs.grid.columns
-    val contactResults by produceState<Pair<String, List<ContactEntry>>?>(null, search, prefs.contacts, permissionSignal) {
-        value = null
-        if (prefs.contacts && search.isNotBlank()) {
+    val contactState = remember(search, prefs.contacts, permissionSignal, active) { mutableStateOf<List<ContactEntry>?>(null) }
+    LaunchedEffect(contactState) {
+        if (active && prefs.contacts && search.isNotBlank()) {
             delay(150)
-            value = search to withContext(Dispatchers.IO) { repository.contacts(search, limit = 15) }
+            contactState.value = withContext(Dispatchers.IO) { repository.contacts(search, limit = 15) }
         }
     }
-    val contacts = contactResults?.takeIf { it.first == search && prefs.contacts }?.second.orEmpty()
+    val contacts = contactState.value.orEmpty()
     val shortcutRevision by repository.shortcutRevision.collectAsStateWithLifecycle()
-    val allShortcuts by produceState<List<NativeShortcut>>(emptyList(), apps, prefs.shortcuts, permissionSignal, shortcutRevision) {
-        value = if (prefs.shortcuts) withContext(Dispatchers.IO) {
-            repository.shortcuts(apps)
-        } else emptyList()
+    val searchShortcuts = active && prefs.shortcuts && search.isNotBlank()
+    val shortcutState = remember(apps, searchShortcuts, permissionSignal, shortcutRevision) {
+        mutableStateOf<List<NativeShortcut>?>(null)
+    }
+    LaunchedEffect(shortcutState) {
+        if (searchShortcuts) shortcutState.value = withContext(Dispatchers.IO) { repository.shortcuts(apps) }
+    }
+    val allShortcuts = shortcutState.value
+    val hiddenShortcutSources = remember(apps, state.hiddenApps, prefs.hiddenApps, searchShortcuts) {
+        if (!searchShortcuts || prefs.hiddenApps || state.hiddenApps.isEmpty()) emptySet()
+        else apps.asSequence().filter { it.key in state.hiddenApps }.map { it.component to it.user }.toSet()
+    }
+    val visibleShortcutPackages = remember(apps, state.hiddenApps, hiddenShortcutSources) {
+        if (hiddenShortcutSources.isEmpty()) emptySet()
+        else apps.asSequence().filter { it.key !in state.hiddenApps }.map { it.packageName to it.user }.toSet()
     }
     val localResults = remember(apps, allShortcuts, prefs.apps, prefs.hiddenApps, prefs.shortcuts,
-        prefs.math, state.hiddenApps, state.overrides, resultLimit) {
+        prefs.math, state.hiddenApps, state.overrides, resultLimit, active) {
         mutableStateOf<LocalSearchResults?>(null)
     }
     LaunchedEffect(localResults, search) {
+        if (!active || search.isBlank()) return@LaunchedEffect
         localResults.value = withContext(Dispatchers.Default) {
             val workContext = currentCoroutineContext()
             // Keep prefix matches first without sorting or retaining every match.
@@ -136,7 +150,7 @@ fun SearchScreen(
             val visibleOthers = ArrayList<AppEntry>()
             val hiddenPrefixes = ArrayList<AppEntry>()
             val hiddenOthers = ArrayList<AppEntry>()
-            if (search.isNotBlank() && (prefs.apps || prefs.hiddenApps)) for (app in apps) {
+            if (prefs.apps || prefs.hiddenApps) for (app in apps) {
                 workContext.ensureActive()
                 val hidden = app.key in state.hiddenApps
                 if (if (hidden) !prefs.hiddenApps else !prefs.apps) continue
@@ -150,36 +164,43 @@ fun SearchScreen(
                 }
                 if (target.size < resultLimit) target.add(app)
             }
-            val hiddenShortcutApps = if (prefs.shortcuts && !prefs.hiddenApps) apps.asSequence().filter {
-                workContext.ensureActive()
-                it.key in state.hiddenApps
-            }.map { it.packageName to it.user }.toSet() else emptySet()
-            val shortcuts = if (!prefs.shortcuts || search.isBlank()) emptyList() else allShortcuts.asSequence().filter { shortcut ->
+            val shortcuts = allShortcuts.orEmpty().asSequence().filter { shortcut ->
                 workContext.ensureActive()
                 shortcut.label.contains(search, true) &&
-                    (prefs.hiddenApps || (shortcut.packageName to shortcut.user) !in hiddenShortcutApps)
+                    (hiddenShortcutSources.isEmpty() || if (shortcut.activity != null) {
+                        (shortcut.activity to shortcut.user) !in hiddenShortcutSources
+                    } else (shortcut.packageName to shortcut.user) in visibleShortcutPackages)
             }.take(12).toList()
             workContext.ensureActive()
-            val calculation = if (prefs.math && search.isNotBlank()) SearchEngine.calculate(search) else null
+            val calculation = if (prefs.math) SearchEngine.calculate(search) else null
             LocalSearchResults(search, (visiblePrefixes + visibleOthers).take(resultLimit),
                 (hiddenPrefixes + hiddenOthers).take(resultLimit), shortcuts, calculation)
         }
     }
-    val results = localResults.value
+    val results = localResults.value?.takeIf { it.query == search }
+    val resultsReady = results != null && (!prefs.contacts || contactState.value != null) &&
+        (!searchShortcuts || allShortcuts != null)
     val matches = results?.apps.orEmpty()
     val hiddenMatches = results?.hiddenApps.orEmpty()
     val shortcuts = results?.shortcuts.orEmpty()
-    val calculation = results?.takeIf { it.query == search }?.calculation
-    val settings = if (prefs.settings && search.isNotBlank()) SearchEngine.settingTargets.filter { it.title.contains(search, true) } else emptyList()
+    val calculation = results?.calculation
+    val settings = remember(prefs.settings, search) {
+        if (prefs.settings && search.isNotBlank()) SearchEngine.settingTargets.filter { it.title.contains(search, true) } else emptyList()
+    }
 
+    val hasScheme = search.startsWith("http://", true) || search.startsWith("https://", true)
     val candidateUrl = when {
         search.startsWith("http://", true) -> "http://${search.substring(7)}"
         search.startsWith("https://", true) -> "https://${search.substring(8)}"
         else -> "https://$search"
     }
     val websiteUrl = candidateUrl.takeIf {
-        prefs.website && calculation == null && search.isNotBlank() && !search.any(Char::isWhitespace) &&
-            runCatching { java.net.URI(it).let { uri -> uri.scheme.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank() && uri.host.contains('.') && uri.userInfo == null } }.getOrDefault(false)
+        prefs.website && (!prefs.math || results != null) && calculation == null && search.isNotBlank() && !search.any(Char::isWhitespace) &&
+            runCatching {
+                val uri = java.net.URI(it)
+                val host = uri.host
+                !host.isNullOrBlank() && (hasScheme || '.' in host || ':' in host) && uri.userInfo == null && uri.port in -1..65535
+            }.getOrDefault(false)
     }
 
     fun openWeb() {
@@ -188,38 +209,51 @@ fun SearchScreen(
         }.onFailure { android.widget.Toast.makeText(context, "Check your custom search URL in Settings", android.widget.Toast.LENGTH_SHORT).show() }
     }
 
+    LaunchedEffect(submittedQuery, active, search, resultsReady) {
+        if (!active) {
+            submittedQuery = null
+            return@LaunchedEffect
+        }
+        if (!resultsReady || submittedQuery != search || latestQuery.value != search) return@LaunchedEffect
+        submittedQuery = null
+        val target = prefs.targetOrder.firstOrNull {
+            when (it) {
+                SearchTarget.APPS -> matches.isNotEmpty()
+                SearchTarget.HIDDEN_APPS -> hiddenMatches.isNotEmpty()
+                SearchTarget.CONTACTS -> contacts.isNotEmpty()
+                SearchTarget.SHORTCUTS -> shortcuts.isNotEmpty()
+                SearchTarget.SETTINGS -> settings.isNotEmpty()
+                SearchTarget.MATH -> calculation != null
+                SearchTarget.WEBSITE -> websiteUrl != null
+                SearchTarget.WEB -> prefs.web && search.isNotBlank()
+                SearchTarget.PLAY_STORE -> prefs.playStore && search.isNotBlank()
+            }
+        }
+        if (target != null) keyboard?.hide()
+        when (target) {
+            SearchTarget.APPS -> actions.launch(matches.first())
+            SearchTarget.HIDDEN_APPS -> actions.launch(hiddenMatches.first())
+            SearchTarget.CONTACTS -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(contacts.first().lookupUri)))
+            SearchTarget.SHORTCUTS -> actions.shortcut(shortcuts.first())
+            SearchTarget.SETTINGS -> SystemActions.open(context, Intent(settings.first().action))
+            SearchTarget.MATH -> clipboard?.setPrimaryClip(ClipData.newPlainText("Calculation", calculation!!))
+            SearchTarget.WEBSITE -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(websiteUrl!!)))
+            SearchTarget.WEB -> openWeb()
+            SearchTarget.PLAY_STORE -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(SearchEngine.playStoreUrl(search))))
+            null -> Unit
+        }
+    }
+
     val searchField = @Composable {
         LauncherSearchField(
             query = query,
-            onQuery = { latestQuery.value = it.trim(); onQuery(it) },
-            placeholder = if (prefs.barText.isNotBlank()) prefs.barText else "Apps, people, calculations…",
-            onSubmit = submit@{
-                if (results?.query != latestQuery.value) return@submit
-                val target = prefs.targetOrder.firstOrNull { when (it) {
-                    SearchTarget.APPS -> matches.isNotEmpty()
-                    SearchTarget.HIDDEN_APPS -> hiddenMatches.isNotEmpty()
-                    SearchTarget.CONTACTS -> contacts.isNotEmpty()
-                    SearchTarget.SHORTCUTS -> shortcuts.isNotEmpty()
-                    SearchTarget.SETTINGS -> settings.isNotEmpty()
-                    SearchTarget.MATH -> calculation != null
-                    SearchTarget.WEBSITE -> websiteUrl != null
-                    SearchTarget.WEB -> prefs.web && search.isNotBlank()
-                    SearchTarget.PLAY_STORE -> prefs.playStore && search.isNotBlank()
-                } }
-                if (target != null) keyboard?.hide()
-                when (target) {
-                    SearchTarget.APPS -> actions.launch(matches.first())
-                    SearchTarget.HIDDEN_APPS -> actions.launch(hiddenMatches.first())
-                    SearchTarget.CONTACTS -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(contacts.first().lookupUri)))
-                    SearchTarget.SHORTCUTS -> actions.shortcut(shortcuts.first())
-                    SearchTarget.SETTINGS -> SystemActions.open(context, Intent(settings.first().action))
-                    SearchTarget.MATH -> clipboard?.setPrimaryClip(ClipData.newPlainText("Calculation", calculation!!))
-                    SearchTarget.WEBSITE -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(websiteUrl!!)))
-                    SearchTarget.WEB -> openWeb()
-                    SearchTarget.PLAY_STORE -> SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(SearchEngine.playStoreUrl(search))))
-                    null -> Unit
-                }
+            onQuery = {
+                latestQuery.value = it.trim()
+                submittedQuery = null
+                onQuery(it)
             },
+            placeholder = if (prefs.barText.isNotBlank()) prefs.barText else "Apps, people, calculations…",
+            onSubmit = { submittedQuery = latestQuery.value.takeIf { it.isNotBlank() } },
             onVoice = if (prefs.voice) onVoice else null,
             theme = state.prefs.appearance.search,
             focusRequester = focus,
@@ -235,11 +269,16 @@ fun SearchScreen(
         }
 
 
+        val appIndex = remember(apps) { apps.associateBy { it.key } }
+        val packageLabels = remember(apps) { apps.distinctBy { it.packageName to it.user }.associate { (it.packageName to it.user) to it.label } }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
             if (search.isBlank()) {
                 val recentApps = if (prefs.history) state.history.asSequence().mapNotNull { key ->
-                    apps.firstOrNull { it.key == key }
+                    appIndex[key]
                 }.filter { prefs.hiddenApps || it.key !in state.hiddenApps }.take(12).toList() else emptyList()
+                if (recentApps.isEmpty() && prefs.hint) {
+                    item { Text("Search your launcher", modifier = Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
                 if (recentApps.isNotEmpty()) {
                     item { SectionLabel("Recent apps", "Clear", { actions.update { it.copy(history = emptyList()) } }) }
                     items(recentApps, key = { it.key }) { app ->
@@ -261,7 +300,7 @@ fun SearchScreen(
             } else {
                 val hasResults = matches.isNotEmpty() || hiddenMatches.isNotEmpty() || shortcuts.isNotEmpty() || contacts.isNotEmpty() || settings.isNotEmpty() || calculation != null || websiteUrl != null
 
-                if (!hasResults && !prefs.web && !prefs.playStore) {
+                if (resultsReady && !hasResults && !prefs.web && !prefs.playStore) {
                     item {
                         Box(Modifier.fillMaxWidth().padding(vertical = 20.dp), contentAlignment = Alignment.Center) {
                             Text("No results were found", fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -290,7 +329,7 @@ fun SearchScreen(
                                 item { SectionLabel("Applications · ${matches.size}") }
                                 if (prefs.grid.listMode) items(matches, key = { it.key }) { app ->
                                     AppListRow(app, repository, state, { keyboard?.hide(); actions.launch(app) }, { actions.menu(app) },
-                                        appRowPrefs, draggable = true, modifier = Modifier.heightIn(min = 64.dp))
+                                        appRowPrefs, draggable = true, modifier = Modifier.heightIn(min = 64.dp), badgeCount = badges[app.badgeKey] ?: 0)
                                 }
                                 else items(matches.chunked(prefs.grid.columns)) { row ->
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy((prefs.grid.spacing / 2).dp)) {
@@ -306,7 +345,7 @@ fun SearchScreen(
                                 item { SectionLabel("Hidden applications · ${hiddenMatches.size}") }
                                 if (prefs.grid.listMode) items(hiddenMatches, key = { "hidden:${it.key}" }) { app ->
                                     AppListRow(app, repository, state, { keyboard?.hide(); actions.launch(app) }, { actions.menu(app) },
-                                        appRowPrefs, modifier = Modifier.heightIn(min = 64.dp))
+                                        appRowPrefs, modifier = Modifier.heightIn(min = 64.dp), badgeCount = badges[app.badgeKey] ?: 0)
                                 } else items(hiddenMatches.chunked(prefs.grid.columns)) { row ->
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy((prefs.grid.spacing / 2).dp)) {
                                         row.forEach { app ->
@@ -322,7 +361,7 @@ fun SearchScreen(
                                 items(shortcuts, key = { "${it.packageName}:${it.id}:${it.user}" }) { shortcut ->
                                     ActionRow(shortcut.label, Icons.AutoMirrored.Rounded.Shortcut, {
                                         actions.shortcut(shortcut); keyboard?.hide()
-                                    }, apps.firstOrNull { it.packageName == shortcut.packageName }?.label)
+                                    }, packageLabels[shortcut.packageName to shortcut.user])
                                 }
                             }
                             SearchTarget.CONTACTS -> if (contacts.isNotEmpty()) {
@@ -375,5 +414,5 @@ fun SearchScreen(
             Spacer(Modifier.height(8.dp))
         }
     }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(active) { if (active) focus.requestFocus() }
 }

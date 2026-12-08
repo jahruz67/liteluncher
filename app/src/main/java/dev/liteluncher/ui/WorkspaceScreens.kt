@@ -5,7 +5,10 @@ package dev.liteluncher.ui
 import dev.liteluncher.ui.CompactAlertDialog as AlertDialog
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.compose.foundation.Canvas
@@ -23,6 +26,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
@@ -48,6 +52,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -58,7 +63,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.liteluncher.data.*
 import dev.liteluncher.platform.*
@@ -69,6 +73,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.Collator
+import java.text.Normalizer
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -95,7 +100,7 @@ fun HomeScreen(
     val folders = remember(state.homeFolders, foldersById) { state.homeFolders.mapNotNull(foldersById::get) }
     val homeShortcuts = remember(state.shortcuts) { state.shortcuts.filter { it.container == "home" } }
     val context = LocalContext.current
-    val showSearchBar = Screen.HOME in state.prefs.search.barScreens
+    val showSearchBar = Screen.HOME in state.prefs.search.barScreens && Screen.SEARCH in state.prefs.navigation.enabledScreens
     val barAtBottom = state.prefs.search.barAtBottom
 
     Box(Modifier.fillMaxSize()) {
@@ -158,7 +163,8 @@ fun HomeScreen(
             ) {
                 items(selected.take(slotCount), key = { it.key }) { app ->
                     if (prefs.listMode) Box(Modifier.height(rowHeight)) {
-                        AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs, !prefs.preventChanges, LayoutArea.HOME)
+                        AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs, !prefs.preventChanges, LayoutArea.HOME,
+                            badgeCount = badges[app.badgeKey] ?: 0)
                     }
                     else AppTile(app, repository, state, prefs, badges[app.badgeKey] ?: 0, { actions.launch(app) }, { actions.menu(app) }, Modifier.fillMaxWidth().height(rowHeight),
                         draggable = !prefs.preventChanges, dragArea = LayoutArea.HOME)
@@ -228,6 +234,22 @@ fun HomeScreen(
 internal fun ClockHeader(prefs: ClockPrefs, modifier: Modifier = Modifier) {
     var now by remember { mutableStateOf(ZonedDateTime.now()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                now = ZonedDateTime.now()
+            }
+        }
+        val registered = runCatching {
+            ContextCompat.registerReceiver(context, receiver, IntentFilter().apply {
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_DATE_CHANGED)
+            }, ContextCompat.RECEIVER_EXPORTED)
+        }.isSuccess
+        onDispose { if (registered) context.unregisterReceiver(receiver) }
+    }
     LaunchedEffect(lifecycle, prefs.analog) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val interval = if (prefs.analog) 1_000L else 60_000L
@@ -237,7 +259,11 @@ internal fun ClockHeader(prefs: ClockPrefs, modifier: Modifier = Modifier) {
             }
         }
     }
-    val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
+    val dateFormatter = remember(locale, prefs.showDay, prefs.showYear) {
+        val skeleton = (if (prefs.showDay) "EEEE" else "") + (if (prefs.showYear) "y" else "") + "MMMd"
+        DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, skeleton), locale)
+    }
     val color = parseColor(prefs.color, Mist)
     val accent = MaterialTheme.colorScheme.primary
     val font = when (prefs.font) {
@@ -270,7 +296,7 @@ internal fun ClockHeader(prefs: ClockPrefs, modifier: Modifier = Modifier) {
                     onClick = onClockClick
                 ).align(Alignment.Start), contentAlignment = Alignment.Center) {
                 Canvas(Modifier.fillMaxSize()) {
-                    val radius = size.minDimension / 2f - 4f
+                    val radius = (size.minDimension / 2f - 2.dp.toPx()).coerceAtLeast(0f)
                     val center = Offset(size.width / 2f, size.height / 2f)
                     drawCircle(color = color.copy(alpha = 0.15f), radius = radius)
                     drawCircle(color = color, radius = radius, style = Stroke(width = 2.dp.toPx()))
@@ -330,8 +356,7 @@ internal fun ClockHeader(prefs: ClockPrefs, modifier: Modifier = Modifier) {
         }
             if (prefs.showDate) {
                 Text(
-                    text = now.format(DateTimeFormatter.ofPattern(
-                        (if (prefs.showDay) "EEEE, " else "") + "MMM d" + (if (prefs.showYear) ", yyyy" else ""), Locale.getDefault())),
+                    text = now.format(dateFormatter),
                     color = color,
                     fontSize = (16 * textScale).sp,
                     fontFamily = font,
@@ -354,6 +379,7 @@ private sealed interface DrawerRow {
 private data class DrawerContent(
     val query: String, val rows: List<DrawerRow>, val positions: Map<String, Int>, val firstApp: AppEntry?
 )
+private data class LabeledApp(val app: AppEntry, val label: String)
 
 @Composable
 fun AppDrawer(
@@ -362,38 +388,44 @@ fun AppDrawer(
     repository: AppsRepository,
     badges: Map<String, Int>,
     actions: WorkspaceActions,
-    onVoice: (() -> Unit)? = null
+    onVoice: (() -> Unit)? = null,
+    active: Boolean = true
 ) {
     var filter by rememberSaveable { mutableStateOf("") }
+    var submittedFilter by remember { mutableStateOf<String?>(null) }
     val prefs = state.prefs.drawer
-    val activeFilter = if (Screen.APPS in state.prefs.search.barScreens) filter else ""
+    val activeFilter = if (Screen.APPS in state.prefs.search.barScreens) filter.trim() else ""
     LaunchedEffect(state.prefs.search.barScreens) {
         if (Screen.APPS !in state.prefs.search.barScreens) filter = ""
     }
     val locale = LocalConfiguration.current.locales[0]
     val drawerApps = remember(apps, state.hiddenApps, state.overrides, locale) {
-        mutableStateOf<List<AppEntry>?>(null)
+        mutableStateOf<List<LabeledApp>?>(null)
     }
     LaunchedEffect(drawerApps) {
         drawerApps.value = withContext(Dispatchers.Default) {
             val collator = Collator.getInstance(locale)
             apps.filter { it.key !in state.hiddenApps }
-                .sortedWith { a, b -> collator.compare(state.overrides[a.key]?.label?.ifBlank { a.label } ?: a.label, state.overrides[b.key]?.label?.ifBlank { b.label } ?: b.label) }
+                .map { LabeledApp(it, state.overrides[it.key]?.label?.ifBlank { it.label } ?: it.label) }
+                .sortedWith { a, b -> collator.compare(a.label, b.label) }
         }
     }
     val sortedApps = drawerApps.value
-    val drawerContent = remember(sortedApps, state.overrides) {
+    val drawerContent = remember(sortedApps, activeFilter) {
         mutableStateOf<DrawerContent?>(null)
     }
-    LaunchedEffect(drawerContent, activeFilter) {
+    LaunchedEffect(drawerContent) {
         if (sortedApps == null) return@LaunchedEffect
         drawerContent.value = withContext(Dispatchers.Default) {
             val workContext = currentCoroutineContext()
             val grouped = sortedApps.filter {
                 workContext.ensureActive()
-                (state.overrides[it.key]?.label?.ifBlank { it.label } ?: it.label).contains(activeFilter, true)
+                it.label.contains(activeFilter, true)
             }.groupBy { app ->
-                val first = (state.overrides[app.key]?.label?.ifBlank { app.label } ?: app.label).firstOrNull()?.uppercaseChar()
+                val first = app.label.firstOrNull()?.let { letter ->
+                    if (letter.code < 128) letter.uppercaseChar()
+                    else Normalizer.normalize(letter.toString(), Normalizer.Form.NFD).firstOrNull()?.uppercaseChar()
+                }
                 when {
                     first == null -> "#"
                     first in 'A'..'Z' -> first.toString()
@@ -407,13 +439,20 @@ fun AppDrawer(
                     workContext.ensureActive()
                     positions[letter] = size
                     add(DrawerRow.Header(letter))
-                    group.forEach { add(DrawerRow.App(it)) }
+                    group.forEach { add(DrawerRow.App(it.app)) }
                 }
             }
             DrawerContent(activeFilter, rows, positions, rows.firstNotNullOfOrNull { (it as? DrawerRow.App)?.app })
         }
     }
     val content = drawerContent.value
+    LaunchedEffect(content, submittedFilter, active) {
+        if (!active) submittedFilter = null
+        else if (content != null && content.query == submittedFilter && content.query == filter.trim()) {
+            submittedFilter = null
+            content.firstApp?.let(actions.launch)
+        }
+    }
     val rows = content?.rows.orEmpty()
     val grid = rememberLazyGridState()
     val scope = rememberCoroutineScope()
@@ -436,10 +475,10 @@ fun AppDrawer(
         Box(Modifier.then(if (state.prefs.search.barAtBottom) Modifier.navigationBarsPadding() else Modifier)
             .onSizeChanged { searchBarHeight = with(density) { it.height.toDp() } }
             .padding(end = 10.dp, top = 8.dp, bottom = 8.dp)) {
-            LauncherSearchField(filter, { filter = it }, state.prefs.search.barText, {
-                content?.takeIf { it.query == filter }?.firstApp?.let(actions.launch)
-            },
-                onVoice.takeIf { state.prefs.search.voice }, state.prefs.appearance.search)
+            LauncherSearchField(filter, { filter = it; submittedFilter = null }, state.prefs.search.barText,
+                { submittedFilter = filter.trim() },
+                onVoice.takeIf { state.prefs.search.voice && Screen.SEARCH in state.prefs.navigation.enabledScreens },
+                state.prefs.appearance.search)
         }
     }
 
@@ -467,7 +506,8 @@ fun AppDrawer(
                             Text(row.letter, color = LocalContentColor.current, fontSize = 14.sp, modifier = Modifier.width(22.dp))
                             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .1f), thickness = 0.5.dp)
                         }
-                        is DrawerRow.App -> if (prefs.listMode) AppListRow(row.app, repository, state, { actions.launch(row.app) }, { actions.menu(row.app) }, prefs, draggable = true)
+                        is DrawerRow.App -> if (prefs.listMode) AppListRow(row.app, repository, state, { actions.launch(row.app) }, { actions.menu(row.app) }, prefs,
+                            draggable = true, badgeCount = badges[row.app.badgeKey] ?: 0)
                             else AppTile(row.app, repository, state, prefs, badges[row.app.badgeKey] ?: 0, { actions.launch(row.app) }, { actions.menu(row.app) }, Modifier.fillMaxWidth(), draggable = true)
                     }
                 }
@@ -529,9 +569,8 @@ fun AppDrawer(
 @Composable
 fun AppListRow(app: AppEntry, repository: AppsRepository, state: LauncherState, onClick: () -> Unit, onLongClick: () -> Unit,
     prefs: GridPrefs = state.prefs.drawer, draggable: Boolean = false, dragArea: LayoutArea? = null,
-    modifier: Modifier = Modifier) {
+    modifier: Modifier = Modifier, badgeCount: Int = 0) {
     val label = state.overrides[app.key]?.label?.ifBlank { app.label } ?: app.label
-    val badges by LauncherNotificationService.counts.collectAsStateWithLifecycle()
     var iconBounds by remember { mutableStateOf(Rect.Zero) }
     Row(modifier.fillMaxWidth().semantics { contentDescription = label }.clip(RoundedCornerShape(15.dp))
         .appIconGestures(app, dragArea, draggable, onClick, onLongClick, menuBounds = { iconBounds })
@@ -540,7 +579,6 @@ fun AppListRow(app: AppEntry, repository: AppsRepository, state: LauncherState, 
         if (prefs.labels) Text(label, modifier = Modifier.padding(start = 10.dp).weight(1f), fontSize = (14 * prefs.textScale).sp,
             maxLines = if (prefs.multiline) 2 else 1, overflow = TextOverflow.Ellipsis)
         else Spacer(Modifier.weight(1f))
-        val badgeCount = badges[app.badgeKey] ?: 0
         if (state.prefs.badges.enabled && badgeCount > 0) {
             val showCount = badgeCounts(state.prefs)
             val badgeColor = parseColor(state.prefs.badges.color)
@@ -566,48 +604,52 @@ fun FavoritesScreen(
     listState: LazyListState = rememberLazyListState()
 ) {
     val prefs = state.prefs.favorites
-    val excluded = buildSet {
-        addAll(state.hiddenApps)
-        addAll(prefs.excluded)
-        if (prefs.excludeDock) addAll(state.dockApps.filterNot { it in state.favoriteApps })
-        if (prefs.excludeFolders) state.folders.filter { it.id in state.dockFolders }.forEach { folder -> addAll(folder.apps.filterNot { it in state.favoriteApps }) }
+    val excluded = remember(state.hiddenApps, prefs.excluded, prefs.excludeDock, prefs.excludeFolders,
+        state.dockApps, state.dockFolders, state.folders, state.favoriteApps) {
+        val pinnedKeys = state.favoriteApps.toSet()
+        val dockFolders = state.dockFolders.toSet()
+        buildSet {
+            addAll(state.hiddenApps)
+            addAll(prefs.excluded)
+            if (prefs.excludeDock) state.dockApps.forEach { if (it !in pinnedKeys) add(it) }
+            if (prefs.excludeFolders) state.folders.forEach { folder ->
+                if (folder.id in dockFolders) folder.apps.forEach { if (it !in pinnedKeys) add(it) }
+            }
+        }
     }
-    val favorites = remember(state.favoriteApps, state.launches, apps, prefs, usage, excluded) {
+    val locale = LocalConfiguration.current.locales[0]
+    val favorites = remember(state.favoriteApps, state.launches, state.overrides, apps, prefs, usage, excluded, locale) {
+        val available = apps.filterNot { it.key in excluded }.associateBy { it.key }
+        val collator = Collator.getInstance(locale)
+        val labels = available.mapValues { (key, app) -> state.overrides[key]?.label?.ifBlank { app.label } ?: app.label }
+        val alphabetically = Comparator<String> { a, b -> collator.compare(labels.getValue(a), labels.getValue(b)) }
         val baseList = if (prefs.byUsage) {
-            apps.filter { (state.launches[it.key] ?: 0) > 0 || (usage[it.key] ?: 0) > 0 }
+            available.values.filter { (state.launches[it.key] ?: 0) > 0 || (usage[it.key] ?: 0) > 0 }
                 .sortedByDescending { (usage[it.key] ?: 0L) + (state.launches[it.key] ?: 0) * 60_000L }
                 .map { it.key }
         } else {
-            apps.map { it.key }
+            available.keys.sortedWith(alphabetically)
         }
-        val available = apps.associateBy { it.key }
-        val combined = (state.favoriteApps + baseList).distinct().filter { it !in excluded && it in available }.take(prefs.maxItems)
-        val alphaOrdered = if (prefs.byUsage) combined else combined.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) {
-            state.overrides[it]?.label?.ifBlank { available[it]?.label.orEmpty() } ?: available[it]?.label.orEmpty()
-        })
+        val combined = (state.favoriteApps.asSequence() + baseList.asSequence()).filter { it in available }
+            .distinct().take(prefs.maxItems).toList()
+        val alphaOrdered = if (prefs.byUsage) combined else combined.sortedWith(alphabetically)
         val ordered = if (prefs.reverse) alphaOrdered.reversed() else alphaOrdered
         ordered.mapNotNull(available::get)
     }
 
     val context = LocalContext.current
     val permitted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
-    val contacts by produceState<List<ContactEntry>>(emptyList(), permissionSignal, prefs.showContacts) {
-        value = if (permitted && prefs.showContacts) withContext(Dispatchers.IO) { repository.contacts() } else emptyList()
-    }
-    val pinned by produceState<List<Pair<String, ContactEntry>>>(emptyList(), state.contacts, contacts, permissionSignal, prefs.showContacts) {
-        val references = state.contacts
-        value = if (permitted && prefs.showContacts) withContext(Dispatchers.IO) {
-            references.mapNotNull { reference ->
-                val resolved = runCatching {
-                    android.provider.ContactsContract.Contacts.lookupContact(context.contentResolver, Uri.parse(reference))
-                }.getOrNull()
-                contacts.firstOrNull { it.id == resolved?.lastPathSegment }?.let { reference to it }
-            }
-        } else emptyList()
-    }
     var picker by remember { mutableStateOf(false) }
-    val columns = if (prefs.grid.listMode) 1 else if (prefs.itemsPerRow > 0) prefs.itemsPerRow else 4
-    val showSearchBar = Screen.FAVORITES in state.prefs.search.barScreens
+    val contacts by produceState<List<ContactEntry>?>(null, permissionSignal, prefs.showContacts, permitted, picker) {
+        value = if (permitted && prefs.showContacts && picker) withContext(Dispatchers.IO) { repository.contacts() } else null
+    }
+    val pinned by produceState<List<Pair<String, ContactEntry>>>(emptyList(), state.contacts, permissionSignal, prefs.showContacts, permitted) {
+        value = if (permitted && prefs.showContacts)
+            withContext(Dispatchers.IO) { repository.pinnedContacts(state.contacts) } else emptyList()
+    }
+    val referencesByContact = remember(pinned) { pinned.groupBy({ it.second.id }, { it.first }) }
+    val columns = if (prefs.grid.listMode) 1 else if (prefs.itemsPerRow > 0) prefs.itemsPerRow else prefs.grid.columns
+    val showSearchBar = Screen.FAVORITES in state.prefs.search.barScreens && Screen.SEARCH in state.prefs.navigation.enabledScreens
 
     Column(Modifier.fillMaxSize().padding(horizontal = prefs.grid.borderPaddingDp.dp)) {
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
@@ -631,7 +673,8 @@ fun FavoritesScreen(
         else items(favorites.chunked(columns)) { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy((prefs.grid.spacing / 2).dp)) {
                 row.forEach { app ->
-                    if (prefs.grid.listMode) AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs.grid, true, LayoutArea.FAVORITES)
+                    if (prefs.grid.listMode) AppListRow(app, repository, state, { actions.launch(app) }, { actions.menu(app) }, prefs.grid, true, LayoutArea.FAVORITES,
+                        badgeCount = badges[app.badgeKey] ?: 0)
                     else AppTile(app, repository, state, prefs.grid, badges[app.badgeKey] ?: 0, { actions.launch(app) }, { actions.menu(app) }, Modifier.weight(1f),
                         draggable = true, dragArea = LayoutArea.FAVORITES)
                 }
@@ -641,11 +684,11 @@ fun FavoritesScreen(
         if (prefs.showContacts) {
             item { SectionLabel("People", "Pin contact", { if (permitted) picker = true else actions.requestContacts() }) }
 
-            items(pinned.distinctBy { it.second.id }, key = { "contact:${it.second.id}" }) { (_, person) ->
+            items(if (permitted) pinned.distinctBy { it.second.id } else emptyList(), key = { "contact:${it.second.id}" }) { (_, person) ->
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).combinedClickable(onClick = {
                     SystemActions.open(context, Intent(Intent.ACTION_VIEW, Uri.parse(person.lookupUri)))
                 }, onLongClick = {
-                    val references = pinned.filter { it.second.id == person.id }.map { it.first }.toSet()
+                    val references = referencesByContact[person.id].orEmpty().toSet()
                     actions.update { it.copy(contacts = it.contacts.filterNot { reference -> reference in references }) }
                 }).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(36.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape), contentAlignment = Alignment.Center) { Text(person.name.take(1), color = MaterialTheme.colorScheme.onSecondaryContainer, fontSize = 17.sp) }
@@ -671,17 +714,21 @@ fun FavoritesScreen(
         Spacer(Modifier.height(8.dp))
     }
     }
-    if (picker) AlertDialog(onDismissRequest = { picker = false }, title = { Text("Pin contacts") }, text = {
+    if (picker && permitted && prefs.showContacts) AlertDialog(onDismissRequest = { picker = false }, title = { Text("Pin contacts") }, text = {
         LazyColumn(Modifier.heightIn(max = 400.dp)) {
-            if (contacts.isEmpty()) item { Text("No contacts available on this device.") }
-            items(contacts, key = { it.id }) { person ->
-                val references = pinned.filter { it.second.id == person.id }.map { it.first }.toSet()
-                val selected = references.isNotEmpty() || person.lookupUri in state.contacts
-                val toggle: () -> Unit = {
-                    actions.update { it.copy(contacts = if (selected) it.contacts.filterNot { reference -> reference in references || reference == person.lookupUri } else (it.contacts + person.lookupUri).distinct()) }
-                }
-                Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(selected, onCheckedChange = { toggle() })
+            val choices = contacts
+            if (choices == null) item { CircularProgressIndicator() }
+            else if (choices.isEmpty()) item { Text("No contacts available on this device.") }
+            items(choices.orEmpty(), key = { it.id }) { person ->
+                val references = remember(referencesByContact, person) { referencesByContact[person.id].orEmpty().toSet() + person.lookupUri }
+                val selected = state.contacts.any { it in references }
+                Row(Modifier.fillMaxWidth().toggleable(selected, role = Role.Checkbox, onValueChange = { next ->
+                    actions.update { current ->
+                        if (next) current.copy(contacts = (current.contacts + person.lookupUri).distinct())
+                        else current.copy(contacts = current.contacts.filterNot { it in references })
+                    }
+                }), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(selected, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
                     Text(person.name, fontSize = 14.sp)
                 }
             }

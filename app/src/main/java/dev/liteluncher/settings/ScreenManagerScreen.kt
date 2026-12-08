@@ -13,14 +13,18 @@ import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import dev.liteluncher.data.LauncherState
 import dev.liteluncher.data.NavigationPrefs
@@ -42,8 +46,8 @@ fun ScreenManagerScreen(
     onBack: () -> Unit
 ) {
     val navigation = state.prefs.navigation
-    var showMore by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
     BackHandler(onBack = onBack)
     val setEnabled: (Screen, Boolean) -> Unit = { screen, enabled ->
         if (screen != Screen.HOME) onUpdate { current ->
@@ -70,10 +74,12 @@ fun ScreenManagerScreen(
                 val gap = 8.dp
                 Column(verticalArrangement = Arrangement.spacedBy(gap), horizontalAlignment = Alignment.CenterHorizontally) {
                     ScreenCard(Screen.SEARCH, Screen.SEARCH in navigation.enabledScreens, setEnabled, Modifier.size(cardWidth, cardHeight))
-                    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        listOf(Screen.DESKTOP, Screen.HOME, Screen.APPS).forEach { screen ->
-                            ScreenCard(screen, screen == Screen.HOME || screen in navigation.enabledScreens,
-                                setEnabled, Modifier.size(cardWidth, cardHeight))
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            listOf(Screen.DESKTOP, Screen.HOME, Screen.APPS).forEach { screen ->
+                                ScreenCard(screen, screen == Screen.HOME || screen in navigation.enabledScreens,
+                                    setEnabled, Modifier.size(cardWidth, cardHeight))
+                            }
                         }
                     }
                     ScreenCard(Screen.FAVORITES, Screen.FAVORITES in navigation.enabledScreens, setEnabled, Modifier.size(cardWidth, cardHeight))
@@ -105,16 +111,14 @@ fun ScreenManagerScreen(
                             }
                         }
                     }
-                    ManagerControl(if (navigation.advanced) "Normal Mode" else "Advanced Mode", Icons.Rounded.AddToPhotos, {
-                        val enabling = !navigation.advanced
-                        onUpdate { current -> current.copy(prefs = current.prefs.copy(navigation =
-                            current.prefs.navigation.copy(advanced = enabling))) }
-                        showAdvanced = enabling
+                    ManagerControl("Advanced", Icons.Rounded.AddToPhotos, {
+                        showAdvanced = true
                     }, Modifier.weight(2f))
                     ManagerControl("Reset", Icons.AutoMirrored.Rounded.RotateLeft, {
                         onUpdate { current -> current.copy(prefs = current.prefs.copy(navigation = NavigationPrefs(),
                             desktop = current.prefs.desktop.copy(pageCount = current.minimumDesktopPages))) }
-                    }, Modifier.weight(1f), enabled = navigation != NavigationPrefs() || state.prefs.desktop.pageCount != 1)
+                    }, Modifier.weight(1f), enabled = navigation.copy(advanced = false) != NavigationPrefs() ||
+                        state.prefs.desktop.pageCount != state.minimumDesktopPages)
                 }
             }
         }
@@ -136,7 +140,9 @@ private fun ScreenCard(
     Box(modifier) {
         Column(Modifier.fillMaxSize().clip(MaterialTheme.shapes.large)
             .background(if (enabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest)
-            .clickable(enabled = !enabled) { onSetEnabled(screen, true) }.padding(horizontal = 4.dp),
+            .then(if (enabled) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Enable ${screen.title}") {
+                onSetEnabled(screen, true)
+            }).padding(horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Icon(if (enabled) icon else Icons.Rounded.Add, null,
                 tint = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -191,7 +197,7 @@ private fun AdvancedNavigationDialog(
                 Text("Desktop pages", modifier = Modifier.weight(1f))
                 IconButton(enabled = state.prefs.desktop.pageCount > state.minimumDesktopPages, onClick = {
                     onUpdate { current -> current.copy(prefs = current.prefs.copy(desktop =
-                        current.prefs.desktop.copy(pageCount = (current.prefs.desktop.pageCount - 1).coerceAtLeast(1)))) }
+                        current.prefs.desktop.copy(pageCount = (current.prefs.desktop.pageCount - 1).coerceAtLeast(current.minimumDesktopPages)))) }
                 }) { Icon(Icons.Rounded.Remove, "Remove desktop page") }
                 Text("${state.prefs.desktop.pageCount}")
                 IconButton(enabled = state.prefs.desktop.pageCount < 16, onClick = {

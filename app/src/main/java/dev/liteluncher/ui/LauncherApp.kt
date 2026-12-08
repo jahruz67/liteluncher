@@ -22,14 +22,14 @@ import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -41,24 +41,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import dev.liteluncher.LauncherViewModel
 import dev.liteluncher.data.*
 import dev.liteluncher.platform.*
@@ -181,7 +186,7 @@ fun LauncherApp(
                 focusManager.clearFocus(force = true)
                 manager.navigate(Screen.HOME, state.prefs.navigation)
             }
-        } else toast("This app is unavailable in the current profile")
+        }
         launched
     }
     val navigate: (Screen) -> Unit = { screen ->
@@ -223,7 +228,8 @@ fun LauncherApp(
                 val serial = binding.target.substringAfterLast('|').toLongOrNull()
                 val users = context.getSystemService(UserManager::class.java)
                 val user = serial?.let { users?.getUserForSerialNumber(it) }
-                if (component == null || user == null || !launchShortcut(NativeShortcut(binding.shortcutId, component.packageName, "Shortcut", user))) toast("The shortcut is no longer available")
+                if (component == null || user == null) toast("The shortcut is no longer available")
+                else launchShortcut(NativeShortcut(binding.shortcutId, component.packageName, "Shortcut", user))
             }
         }
     }
@@ -244,7 +250,12 @@ fun LauncherApp(
 
     fun finishWidgetRemoval() {
         lastDeletedWidget?.let { deleted ->
-            if (state.widgets.any { it.id == deleted.id }) widgets.cancelRemoval(deleted.id) else widgets.remove(deleted.id)
+            model.viewModelScope.launch {
+                model.store.updateAndAwait { it }.onSuccess { committed ->
+                    if (committed.widgets.any { it.id == deleted.id }) widgets.cancelRemoval(deleted.id)
+                    else widgets.remove(deleted.id)
+                }
+            }
         }
         lastDeletedWidget = null
     }
@@ -266,18 +277,25 @@ fun LauncherApp(
         val deletedWidget = lastDeletedWidget
         val removedApp = lastDeletedAppKey
         val position = lastDeletedPosition
+        val removalSignal = undoSignal
         undoInProgress = true
         scope.launch {
             try {
                 model.store.updateAndAwait { current ->
                     when {
                         deletedWidget != null -> {
+                            if (current.widgets.any { it.id == deletedWidget.id }) return@updateAndAwait current
                             require(!current.prefs.desktop.preventChanges) { "Desktop is locked" }
-                            require(deletedWidget.page in 0 until current.prefs.desktop.pageCount && WidgetGrid.fits(deletedWidget,
-                                current.widgets + current.desktopObstacles(), current.prefs.desktop.columns, current.prefs.desktop.rows)) {
+                            require(current.widgets.size < MAX_SAVED_WIDGETS) { "The widget limit has been reached" }
+                            val columns = current.prefs.desktop.columns
+                            val rows = current.prefs.desktop.rows
+                            val blocked = current.desktopObstacles().filter { it.page == deletedWidget.page }
+                            val visible = WidgetGrid.arrange(current.widgets.filter { it.page == deletedWidget.page }, columns, rows, blocked).placed
+                            require(deletedWidget.page in 0 until current.prefs.desktop.pageCount &&
+                                WidgetGrid.fits(deletedWidget, visible + blocked, columns, rows)) {
                                 "Free the widget's original space before undoing"
                             }
-                            if (current.widgets.any { it.id == deletedWidget.id }) current else current.copy(widgets = current.widgets + deletedWidget)
+                            current.copy(widgets = current.widgets + deletedWidget)
                         }
                         removedApp != null -> {
                             val result = restoreLayoutApp(current, removedApp.first, removedApp.second, removedApp.third, position)
@@ -288,16 +306,18 @@ fun LauncherApp(
                     }
                 }.onSuccess {
                     deletedWidget?.let { widgets.cancelRemoval(it.id) }
-                    lastDeletedWidget = null
-                    lastDeletedAppKey = null
-                    snackbarVisible = false
+                    if (undoSignal == removalSignal) {
+                        lastDeletedWidget = null
+                        lastDeletedAppKey = null
+                        snackbarVisible = false
+                    }
                 }.onFailure { toast(it.message ?: "The entry could not be restored") }
             } finally { undoInProgress = false }
         }
     }
     val onAppDrop: (DraggedApp, AppDropTarget) -> Unit = { item, target ->
         fun place(current: LauncherState): LayoutEditResult {
-            if (item.movingFolderId != null) return applyFolderDrop(current, item.movingFolderId, item.source, target)
+            if (item.movingFolderId != null) return applyFolderDrop(current, item.movingFolderId, item.source, target, item.desktopPage)
             if (item.desktopPage != null && current.prefs.desktop.preventChanges) return LayoutEditResult(current, "Desktop is locked")
             if (target is AppDropTarget.Area) {
                 if (target.area == LayoutArea.DOCK && !current.prefs.dock.enabled && item.source != LayoutArea.DOCK)
@@ -329,7 +349,8 @@ fun LauncherApp(
                             val targetArea = when (target) {
                                 is AppDropTarget.Area -> target.area
                                 is AppDropTarget.CreateFolder -> target.area
-                                is AppDropTarget.Folder -> if (target.id in state.dockFolders) LayoutArea.DOCK else LayoutArea.HOME
+                                is AppDropTarget.Folder -> target.area ?: if (target.desktopPage == null &&
+                                    target.id !in state.dockFolders) LayoutArea.HOME else null
                                 AppDropTarget.Remove -> null
                                 is AppDropTarget.DesktopCell -> null
                             }
@@ -373,10 +394,9 @@ fun LauncherApp(
         }
     }
     LaunchedEffect(widgets) {
-        model.store.ready.first { it }
-        model.store.error.first { it == null }
+        model.store.snapshotLoaded.first { it }
         val activeIds = model.store.state.value.widgets.mapTo(mutableSetOf()) { it.id }
-        widgets.finishRemovals(activeIds)
+        widgets.finishRemovals(activeIds, lastDeletedWidget?.id?.takeIf { snackbarVisible })
         widgets.finishAdditions(activeIds)
     }
     val needsUsage = panel.isEmpty() && manager.current == Screen.FAVORITES && state.prefs.favorites.byUsage
@@ -428,16 +448,18 @@ fun LauncherApp(
         if (ready) widgets.updateLayout(state.prefs.desktop, state.widgets, currentDesktopPage, desktopObstacles)
     }
     val shortcutRevision by model.apps.shortcutRevision.collectAsStateWithLifecycle()
-    LaunchedEffect(ready, state.shortcuts, state.prefs.gestures, permissionSignal, shortcutRevision) {
-        if (ready) {
-            val gesturePins = state.prefs.gestures.values.mapNotNull { binding ->
+    val snapshotLoaded by model.store.snapshotLoaded.collectAsStateWithLifecycle()
+    LaunchedEffect(snapshotLoaded, state.shortcuts, state.prefs.gestures, permissionSignal, shortcutRevision) {
+        if (snapshotLoaded) {
+            val current = model.store.state.value
+            val gesturePins = current.prefs.gestures.values.mapNotNull { binding ->
                 val component = android.content.ComponentName.unflattenFromString(binding.target.substringBeforeLast('|'))
                 val serial = binding.target.substringAfterLast('|').toLongOrNull()
                 val shortcutId = binding.shortcutId.takeIf { binding.action == Action.SHORTCUT && it.isNotBlank() }
                 if (component == null || serial == null || shortcutId == null) null
                 else PinnedShortcut(shortcutId, component.packageName, "Gesture shortcut", serial)
             }
-            withContext(Dispatchers.IO) { model.apps.syncShortcutPins(state.shortcuts + gesturePins) }
+            model.apps.syncShortcutPins(current.shortcuts + gesturePins)
         }
     }
     var previousIconUris by remember { mutableStateOf(emptySet<String>()) }
@@ -458,8 +480,11 @@ fun LauncherApp(
         val appearance = state.prefs.appearance
         controller.isAppearanceLightStatusBars = when (appearance.statusIcons) { "Always dark" -> true; "Always light" -> false; else -> !darkTheme }
         controller.isAppearanceLightNavigationBars = when (appearance.navigationIcons) { "Always dark" -> true; "Always light" -> false; else -> !darkTheme }
-        activity.window.statusBarColor = if (appearance.customBarColor) android.graphics.Color.parseColor(appearance.statusColor) else android.graphics.Color.TRANSPARENT
-        activity.window.navigationBarColor = if (appearance.customBarColor) android.graphics.Color.parseColor(appearance.navigationColor) else android.graphics.Color.TRANSPARENT
+        activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
+        activity.window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            activity.window.isNavigationBarContrastEnforced = !appearance.customBarColor
+        }
         if (state.prefs.behavior.showStatusBar) controller.show(WindowInsetsCompat.Type.statusBars())
         else controller.hide(WindowInsetsCompat.Type.statusBars())
         controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -476,10 +501,18 @@ fun LauncherApp(
         if (behavior.wallpaperScroll == "Off") {
             (when (behavior.wallpaperAlignment) { "Left" -> 0f; "Right" -> 1f; else -> .5f }) to .5f
         } else {
-            val progress = if (manager.current == Screen.DESKTOP && state.prefs.desktop.pageCount > 1)
-                currentDesktopPage.toFloat() / (state.prefs.desktop.pageCount - 1)
-            else if (horizontalScreens.size <= 1) 0f else
-                (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, (horizontalScreens.size - 1).toFloat()) / (horizontalScreens.size - 1)
+            val horizontalPosition = if (horizontalPaging && manager.current in horizontalScreens) {
+                pager.currentPage + pager.currentPageOffsetFraction
+            } else {
+                val index = horizontalScreens.indexOf(manager.current)
+                (if (index >= 0) index else horizontalScreens.indexOf(Screen.HOME)).toFloat()
+            }
+            val progress = when {
+                manager.current == Screen.DESKTOP && state.prefs.desktop.pageCount > 1 ->
+                    currentDesktopPage.toFloat() / (state.prefs.desktop.pageCount - 1)
+                horizontalScreens.size <= 1 -> .5f
+                else -> horizontalPosition.coerceIn(0f, (horizontalScreens.size - 1).toFloat()) / (horizontalScreens.size - 1)
+            }
             val verticalProgress = if (verticalPaging && manager.current != Screen.SEARCH)
                 (verticalPager.currentPage + verticalPager.currentPageOffsetFraction).coerceIn(0f, 1f)
             else manager.current.y.toFloat()
@@ -535,12 +568,12 @@ fun LauncherApp(
 
         MaterialTheme(colorScheme = workspaceScheme) {
         CompositionLocalProvider(LocalContentColor provides foreground, LocalAppDrag provides drag) {
-            Box(Modifier.fillMaxSize().appDragInput(drag)) {
+            Box(Modifier.fillMaxSize().systemBarBackground(state.prefs.appearance).appDragInput(drag)) {
                 if (launcherSurface != SurfaceTheme.GLASS && panel != "screens" && panel != "layout") Box(Modifier.fillMaxSize().background(surfaceColor(launcherSurface, MaterialTheme.colorScheme.primary)))
                 val appearance = state.prefs.appearance
                 val dimColor = when (appearance.dimMode) {
                     "Off" -> Color.Transparent
-                    "Custom" -> parseColor(appearance.backgroundColor).copy(alpha = appearance.dim)
+                    "Custom" -> parseColor(appearance.backgroundColor).let { it.copy(alpha = it.alpha * appearance.dim) }
                     else -> Color.Black.copy(alpha = appearance.dim)
                 }
                 Box(Modifier.fillMaxSize().background(dimColor))
@@ -554,7 +587,7 @@ fun LauncherApp(
                 } else if (panel == "screens" || panel == "layout") {
                     MaterialTheme(colorScheme = baseScheme) {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                            if (panel == "layout") ManageLayoutScreen(state, model.store::update, { panel = "" })
+                            if (panel == "layout") ManageLayoutScreen(state, apps, model.store::update, { panel = "" })
                             else ScreenManagerScreen(state, model.store::update, { panel = screenManagerReturn })
                         }
                     }
@@ -725,7 +758,8 @@ fun LauncherApp(
                                         repository = model.apps,
                                         badges = badges,
                                         actions = actions,
-                                        onVoice = onVoice
+                                        onVoice = onVoice,
+                                        active = manager.current == Screen.APPS
                                     )
                                     Screen.SEARCH -> SearchScreen(
                                         state = state,
@@ -736,7 +770,8 @@ fun LauncherApp(
                                         query = query,
                                         onQuery = { query = it },
                                         onVoice = onVoice,
-                                        actions = actions
+                                        actions = actions,
+                                        active = manager.current == Screen.SEARCH
                                     )
                                     Screen.FAVORITES -> FavoritesScreen(
                                         state = state,
@@ -751,20 +786,50 @@ fun LauncherApp(
                                     )
                                     Screen.DESKTOP -> Box(Modifier.fillMaxSize().combinedClickable(onClick = {}, onLongClick = actions.widgets)) {
                                         val pageWidgets = state.widgets.filter { it.page == currentDesktopPage }
+                                        val desktopPrefs = state.prefs.desktop
+                                        val pagePlaceholders = remember(state.pendingWidgets, currentDesktopPage, desktopPrefs.columns, desktopPrefs.rows) {
+                                            state.pendingWidgets.filter { it.page == currentDesktopPage }.partition {
+                                                WidgetGrid.fits(it.location(), emptyList(), desktopPrefs.columns, desktopPrefs.rows)
+                                            }
+                                        }
+                                        val removePlaceholder: (PortableWidget) -> Unit = { item ->
+                                            model.store.update { current ->
+                                                if (current.prefs.desktop.preventChanges) current
+                                                else current.copy(pendingWidgets = current.pendingWidgets.filterNot { it.key == item.key })
+                                            }
+                                        }
+                                        val unplaced: (@Composable ColumnScope.() -> Unit)? = if (pagePlaceholders.second.isEmpty()) null else {
+                                            {
+                                                for (item in pagePlaceholders.second) key(item.key) {
+                                                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                        Text(item.provider.substringBefore('/'), Modifier.weight(1f), maxLines = 1)
+                                                        TextButton(enabled = !desktopPrefs.preventChanges, onClick = { removePlaceholder(item) }) {
+                                                            Text("Remove")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Column(Modifier.fillMaxSize()) {
                                             // Multi-page desktop pagination header
                                             val pageCount = state.prefs.desktop.pageCount
-                                            if (pageCount > 1 && state.prefs.behavior.pageIndicators) {
+                                            if (pageCount > 1) {
                                                 Row(
                                                     Modifier.fillMaxWidth().padding(bottom = 8.dp),
                                                     horizontalArrangement = Arrangement.Center,
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    PageIndicators(
-                                                        pageCount = pageCount,
-                                                        currentPage = currentDesktopPage,
-                                                        onSelectPage = { currentDesktopPage = it }
-                                                    )
+                                                    if (state.prefs.behavior.pageIndicators) {
+                                                        PageIndicators(pageCount, currentDesktopPage, onSelectPage = { currentDesktopPage = it })
+                                                    } else {
+                                                        IconButton(onClick = { currentDesktopPage-- }, enabled = currentDesktopPage > 0) {
+                                                            Icon(Icons.Rounded.ChevronLeft, "Previous desktop page")
+                                                        }
+                                                        Text("Desktop ${currentDesktopPage + 1} of $pageCount")
+                                                        IconButton(onClick = { currentDesktopPage++ }, enabled = currentDesktopPage < pageCount - 1) {
+                                                            Icon(Icons.Rounded.ChevronRight, "Next desktop page")
+                                                        }
+                                                    }
                                                 }
                                             }
 
@@ -781,16 +846,17 @@ fun LauncherApp(
                                                 onCanvasBounds = { desktopBounds = it },
                                                 blocked = pageObstacles,
                                                 isActive = manager.current == Screen.DESKTOP && (!horizontalPaging || !pager.isScrollInProgress),
+                                                placeholderOverflow = unplaced,
                                                 overlay = {
                                                     val grid = state.prefs.desktop.grid.copy(columns = state.prefs.desktop.columns, rows = state.prefs.desktop.rows)
                                                     PositionedWorkspace("desktop:$currentDesktopPage", state, apps, model.apps, grid, badges, actions, Modifier.fillMaxSize())
                                                     val cellWidth = maxWidth / grid.columns
                                                     val cellHeight = maxHeight / grid.rows
-                                                    state.pendingWidgets.filter { it.page == currentDesktopPage }.forEach { item ->
+                                                    pagePlaceholders.first.forEach { item ->
                                                         key(item.key) {
                                                             PendingWidgetTile(item, widgets, Modifier.offset(x = cellWidth * item.column, y = cellHeight * item.row)
                                                                 .width(cellWidth * item.columns).height(cellHeight * item.rows), enabled = !state.prefs.desktop.preventChanges) {
-                                                                model.store.update { current -> if (current.prefs.desktop.preventChanges) current else current.copy(pendingWidgets = current.pendingWidgets.filterNot { it.key == item.key }) }
+                                                                removePlaceholder(item)
                                                             }
                                                         }
                                                     }
@@ -807,7 +873,7 @@ fun LauncherApp(
                                             )
                                         }
 
-                                        if (pageWidgets.isEmpty() && state.pendingWidgets.none { it.page == currentDesktopPage } &&
+                                        if (!state.prefs.desktop.preventChanges && pageWidgets.isEmpty() && state.pendingWidgets.none { it.page == currentDesktopPage } &&
                                             state.workspaceKeys("desktop:$currentDesktopPage").isEmpty() && state.prefs.desktop.hint) {
                                             ExtendedFloatingActionButton(
                                                 onClick = actions.widgets,
@@ -851,6 +917,7 @@ fun LauncherApp(
                                 if (horizontalPaging && screen == Screen.HOME) {
                                     Box(Modifier.fillMaxSize().clipToBounds()) {
                                         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(),
+                                            reverseLayout = LocalLayoutDirection.current == LayoutDirection.Rtl,
                                             beyondViewportPageCount = 1,
                                             key = { horizontalScreens[it] }, userScrollEnabled = swipeWithPager && workspacePointerCount < 2 && drag.active == null &&
                                                 manager.current in horizontalScreens && (!verticalPaging || !verticalPager.isScrollInProgress)) { page -> renderPage(horizontalScreens[page]) }
@@ -931,7 +998,10 @@ fun LauncherApp(
                     FolderEditor(selected, apps, { edited ->
                         model.store.update { current ->
                             if (current.folderLocked(edited.id)) current else current.copy(folders = current.folders.map {
-                                if (it.id == edited.id) it.copy(name = edited.name, apps = edited.apps) else it
+                                if (it.id == edited.id) {
+                                    val removed = it.apps.toSet() - edited.apps.toSet()
+                                    it.copy(name = edited.name, apps = edited.apps, entryOrder = it.entryOrder.filterNot { key -> key in removed })
+                                } else it
                             })
                         }
                         editingFolderId = null
@@ -963,6 +1033,43 @@ fun LauncherApp(
                     source = appMenuScreen,
                     fromDock = appMenuFromDock,
                     folderId = appMenuFolderId,
+                    onPin = { area ->
+                        val key = appMenu!!.key
+                        scope.launch {
+                            model.store.updateAndAwait { current ->
+                                if (key in current.layoutApps(area)) current else {
+                                    val result = applyAppDrop(current, key, null, AppDropTarget.Area(area))
+                                    require(result.error == null) { result.error.orEmpty() }
+                                    result.state
+                                }
+                            }.onFailure { toast(it.message ?: "The app could not be pinned") }
+                        }
+                    },
+                    onChangeVisibility = {
+                        val key = appMenu!!.key
+                        model.store.update { current ->
+                            val hidden = if (key in current.hiddenApps) current.hiddenApps - key else current.hiddenApps + key
+                            current.copy(hiddenApps = hidden)
+                        }
+                    },
+                    onLaunchShortcut = { actions.shortcut(it) },
+                    onPinShortcut = { shortcut ->
+                        val serial = appMenu!!.key.substringAfterLast('|').toLongOrNull()
+                        if (serial != null) {
+                            val pinned = PinnedShortcut(shortcut.id, shortcut.packageName, shortcut.label, serial)
+                            scope.launch {
+                                model.store.updateAndAwait { current ->
+                                    require(!current.prefs.home.preventChanges) { "Home is locked" }
+                                    if (current.shortcuts.any { it.container == "home" && it.layoutKey == pinned.layoutKey }) current
+                                    else {
+                                        require(current.shortcuts.size < MAX_SAVED_SHORTCUTS) { "The shortcut limit has been reached" }
+                                        require(current.layoutSpace(LayoutArea.HOME) > 0) { "Home is full. Remove an entry or increase the grid size." }
+                                        current.copy(shortcuts = current.shortcuts + pinned)
+                                    }
+                                }.onFailure { toast(it.message ?: "The shortcut could not be pinned") }
+                            }
+                        }
+                    },
                     onRemove = {
                         val key = appMenu!!.key
                         val desktopPage = appMenuDesktopPage
@@ -982,7 +1089,7 @@ fun LauncherApp(
                 if (editApp != null) EditAppDialog(
                     app = editApp!!,
                     state = state,
-                    update = model.store::update,
+                    update = model.store::updateAndAwait,
                     onDismiss = { editAppKey = null }
                 )
 
@@ -998,19 +1105,31 @@ fun LauncherApp(
 
             }
             }
-                if (state.prefs.appearance.customBarColor) {
-                    val nav = WindowInsets.navigationBars.asPaddingValues()
-                    val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
-                    val navColor = parseColor(state.prefs.appearance.navigationColor, Color.Transparent)
-                    Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()
-                        .height(WindowInsets.statusBars.asPaddingValues().calculateTopPadding())
-                        .background(parseColor(state.prefs.appearance.statusColor, Color.Transparent)))
-                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(nav.calculateBottomPadding()).background(navColor))
-                    Box(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(nav.calculateStartPadding(direction)).background(navColor))
-                    Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(nav.calculateEndPadding(direction)).background(navColor))
-                }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun Modifier.systemBarBackground(prefs: AppearancePrefs): Modifier {
+    if (!prefs.customBarColor) return this
+    val status = WindowInsets.statusBars
+    val navigation = WindowInsets.navigationBars
+    val statusColor = parseColor(prefs.statusColor, Color.Transparent)
+    val navigationColor = parseColor(prefs.navigationColor, Color.Transparent)
+    return drawWithContent {
+        drawContent()
+        val top = status.getTop(this).toFloat()
+        if (top > 0f) drawRect(statusColor, size = Size(size.width, top))
+        val left = navigation.getLeft(this, layoutDirection).toFloat()
+        val right = navigation.getRight(this, layoutDirection).toFloat()
+        val bottom = navigation.getBottom(this).toFloat()
+        if (left > 0f) drawRect(navigationColor, size = Size(left, size.height))
+        if (right > 0f) drawRect(navigationColor, topLeft = Offset(size.width - right, 0f), size = Size(right, size.height))
+        if (bottom > 0f) {
+            drawRect(navigationColor, topLeft = Offset(left, size.height - bottom),
+                size = Size((size.width - left - right).coerceAtLeast(0f), bottom))
         }
     }
 }
@@ -1034,7 +1153,7 @@ internal fun FloatingDock(
     val dragging = drag?.active != null
     val hovering = dragging && !prefs.preventChanges && when (val target = drag?.hovered?.target) {
         is AppDropTarget.Area -> target.area == LayoutArea.DOCK
-        is AppDropTarget.Folder -> target.id in state.dockFolders && drag?.active?.movingFolderId == null
+        is AppDropTarget.Folder -> target.area == LayoutArea.DOCK && drag?.active?.movingFolderId == null
         else -> false
     }
     val hoverProgress by animateFloatAsState(
@@ -1051,21 +1170,34 @@ internal fun FloatingDock(
     }
     val hidden = if (scrolling && prefs.showWhenScrolling) false else idleHidden || (scrolling && prefs.hideOnScroll)
     val isRight = prefs.side == "Right"
-    val dockScroll = rememberScrollState()
+    val dockScroll = rememberLazyListState()
     val dockWidth = (56 * prefs.iconScale + 12).dp.coerceAtLeast(56.dp)
     val theme = state.prefs.appearance.dock
     val shape = if (isRight) RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
         else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
     BoxWithConstraints(Modifier.fillMaxHeight().width(dockWidth).windowInsetsPadding(WindowInsets.safeDrawing)
         .pointerInput(Unit) {
-            awaitPointerEventScope { while (true) {
-                touching = awaitPointerEvent().changes.any { it.pressed }
-            } }
+            try {
+                awaitPointerEventScope { while (true) {
+                    touching = awaitPointerEvent().changes.any { it.pressed }
+                } }
+            } finally {
+                touching = false
+            }
         }
         .then(if (!prefs.preventChanges) Modifier.appDropTarget(AppDropTarget.Area(LayoutArea.DOCK), 1) else Modifier)) {
-        val dockKeys = state.workspaceKeys("dock")
-        val dockRows = state.workspacePositions("dock", 1, MAX_LAYOUT_APPS).associate { it.key to it.row }
-        val totalItems = (dockRows.values.maxOrNull()?.plus(1) ?: 0) + (if (prefs.allApps) 1 else 0)
+        val dockRows = remember(state.dockApps, state.dockFolders, state.shortcuts, state.positions) {
+            val positions = state.workspacePositions("dock", 1, MAX_LAYOUT_APPS).sortedBy { it.row }
+            val placed = positions.mapTo(hashSetOf()) { it.key }
+            buildList<String?> {
+                for (position in positions) {
+                    while (size < position.row) add(null)
+                    add(position.key)
+                }
+                addAll(state.workspaceKeys("dock").filterNot { it in placed })
+            }
+        }
+        val totalItems = dockRows.size + if (prefs.allApps) 1 else 0
         val itemHeight = (56 * prefs.iconScale + if (prefs.labels) 36 else 16).dp
         val estimatedHeight = (totalItems.coerceIn(1, prefs.maxItems) * (56 * prefs.iconScale + if (prefs.labels) 36 else 16) + prefs.padding * 2).dp.coerceAtMost(maxHeight)
         val height = if (prefs.fullWidth) maxHeight else (estimatedHeight + 48.dp * hoverProgress).coerceAtMost(maxHeight)
@@ -1073,15 +1205,16 @@ internal fun FloatingDock(
         CompositionLocalProvider(LocalContentColor provides surfaceContent(theme)) {
             if (hidden) {
                 IconButton(onClick = { idleHidden = false; interaction++ }, modifier = Modifier.align(Alignment.Center)) {
-                    Icon(Icons.Rounded.ChevronLeft, "Show dock")
+                    Icon(if (isRight) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight, "Show dock")
                 }
             } else {
-            Column(
+            LazyColumn(
+                state = dockScroll,
                 Modifier.offset(y = top).width(dockWidth).height(height)
                     .clip(shape)
                     .background(surfaceColor(theme, MaterialTheme.colorScheme.primary))
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .7f * hoverProgress), shape)
-                    .verticalScroll(dockScroll).padding(vertical = prefs.padding.dp),
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .7f * hoverProgress), shape),
+                contentPadding = PaddingValues(vertical = prefs.padding.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 val grid = GridPrefs(iconScale = prefs.iconScale, labels = prefs.labels, textScale = .9f)
@@ -1090,18 +1223,15 @@ internal fun FloatingDock(
                         Icon(Icons.Rounded.Apps, "All applications")
                     }
                 }
-                if (prefs.allApps && prefs.allAppsLeft) allAppsButton()
-                var nextDockRow = 0
-                dockKeys.forEach { itemKey ->
-                    val row = dockRows[itemKey] ?: nextDockRow
-                    repeat((row - nextDockRow).coerceAtLeast(0)) { Spacer(Modifier.height(itemHeight)) }
-                    key(itemKey) { WorkspaceEntry(itemKey, "dock", state, apps, repository, grid, badges, actions,
-                        Modifier.fillMaxWidth().height(itemHeight)) }
-                    nextDockRow = row + 1
+                if (prefs.allApps && prefs.allAppsLeft) item { allAppsButton() }
+                itemsIndexed(dockRows, key = { row, itemKey -> itemKey?.let { "entry:$it" } ?: "empty:$row" }) { _, itemKey ->
+                    if (itemKey == null) Spacer(Modifier.height(itemHeight))
+                    else WorkspaceEntry(itemKey, "dock", state, apps, repository, grid, badges, actions,
+                        Modifier.fillMaxWidth().height(itemHeight))
                 }
-                if (prefs.allApps && !prefs.allAppsLeft) allAppsButton()
-                if (totalItems == 0) IconButton(onClick = { actions.navigate(Screen.APPS) }) {
-                    Icon(Icons.Rounded.Add, "Add apps to dock")
+                if (prefs.allApps && !prefs.allAppsLeft) item { allAppsButton() }
+                if (totalItems == 0) item {
+                    IconButton(onClick = { actions.navigate(Screen.APPS) }) { Icon(Icons.Rounded.Add, "Add apps to dock") }
                 }
             }
             }

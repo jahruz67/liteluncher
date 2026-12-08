@@ -24,6 +24,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -54,10 +55,16 @@ internal class AppDragController(private val onDragStart: () -> Unit, private va
     val regions = mutableStateMapOf<Any, AppDropRegion>()
     val dismissedFolders = mutableStateListOf<String>()
     val hovered by derivedStateOf {
-        if (active == null) null else regions.values.filter {
-            val folder = it.target as? AppDropTarget.Folder
-            it.bounds.contains(position) && (folder == null || folder.id !in dismissedFolders)
-        }.maxByOrNull { it.priority }
+        if (active == null) null else {
+            var best: AppDropRegion? = null
+            val point = position
+            for (region in regions.values) {
+                if (region.priority <= (best?.priority ?: Int.MIN_VALUE) || !region.bounds.contains(point)) continue
+                val folder = region.target as? AppDropTarget.Folder
+                if (folder == null || folder.id !in dismissedFolders) best = region
+            }
+            best
+        }
     }
 
     fun begin(app: AppEntry, source: LayoutArea?, token: Any, point: Offset, touchSlop: Float, folderId: String?, movingFolderId: String? = null, desktopPage: Int? = null) {
@@ -126,15 +133,21 @@ internal fun Modifier.appDragInput(drag: AppDragController): Modifier = pointerI
 @Composable
 internal fun Modifier.appDropTarget(target: AppDropTarget, priority: Int = 0, centerOnly: Boolean = false): Modifier {
     val drag = LocalAppDrag.current ?: return this
-    val token = remember { Any() }
+    val token = remember(drag) { Any() }
+    var positionedBounds by remember(drag) { mutableStateOf<Rect?>(null) }
     DisposableEffect(drag, token) { onDispose { drag.regions.remove(token) } }
-    return onGloballyPositioned {
-        val bounds = it.boundsInRoot()
+    fun publish(bounds: Rect) {
         val hitBounds = if (centerOnly) Rect(
             bounds.left + bounds.width * .25f, bounds.top + bounds.height * .25f,
             bounds.right - bounds.width * .25f, bounds.bottom - bounds.height * .25f
         ) else bounds
         drag.regions[token] = AppDropRegion(hitBounds, target, priority)
+    }
+    SideEffect { positionedBounds?.let(::publish) }
+    return onGloballyPositioned {
+        val bounds = it.boundsInRoot()
+        positionedBounds = bounds
+        publish(bounds)
     }
 }
 
@@ -149,6 +162,7 @@ internal fun Modifier.appIconGestures(
         else combinedClickable(onClick = onClick ?: {}, onLongClick = onMenu)
     val token = remember(app.key, area, folderId, desktopPage) { Any() }
     val bounds = remember { mutableStateOf(Rect.Zero) }
+    val origin = remember { mutableStateOf(Offset.Zero) }
     val menu by rememberUpdatedState(onMenu)
     val anchorBounds by rememberUpdatedState(menuBounds)
     val click by rememberUpdatedState(onClick)
@@ -162,13 +176,16 @@ internal fun Modifier.appIconGestures(
     }
     if (!enabled) return onGloballyPositioned { bounds.value = it.boundsInRoot() }
         .combinedClickable(onClick = onClick ?: {}, onLongClick = if (onMenu != null) showMenu else null)
-    val target: AppDropTarget? = if (movingFolderId != null) AppDropTarget.Folder(movingFolderId)
+    val target: AppDropTarget? = if (movingFolderId != null) AppDropTarget.Folder(movingFolderId, area = area, desktopPage = desktopPage)
         else if (folderId != null) AppDropTarget.Folder(folderId, app.key) else area?.let { AppDropTarget.Area(it, app.key) }
     val folderTarget = if (movingFolderId == null && folderId == null && area != null && area != LayoutArea.FAVORITES && area != LayoutArea.DOCK)
         AppDropTarget.CreateFolder(area, app.key) else null
     return then(if (target != null) Modifier.appDropTarget(target, if (folderId != null) 5 else 4) else Modifier)
         .then(if (folderTarget != null) Modifier.appDropTarget(folderTarget, 5, centerOnly = true) else Modifier)
-        .onGloballyPositioned { bounds.value = it.boundsInRoot() }
+        .onGloballyPositioned {
+            origin.value = it.positionInRoot()
+            bounds.value = it.boundsInRoot()
+        }
         .alpha(if (drag.active?.token === token) .3f else 1f)
         .then(if (drag.active?.app?.key != app.key && drag.active != null &&
             (target != null && drag.hovered?.target == target || folderTarget != null && drag.hovered?.target == folderTarget))
@@ -186,7 +203,7 @@ internal fun Modifier.appIconGestures(
             detectDragGesturesAfterLongPress(
                 onDragStart = { point ->
                     feedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                    drag.begin(app, area, token, bounds.value.topLeft + point, viewConfiguration.touchSlop, folderId, movingFolderId, desktopPage)
+                    drag.begin(app, area, token, origin.value + point, viewConfiguration.touchSlop, folderId, movingFolderId, desktopPage)
                     showMenu()
                 },
                 // The root owns movement and completion, including after this icon is disposed.
