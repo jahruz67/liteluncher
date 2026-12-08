@@ -1228,7 +1228,7 @@ internal fun FloatingDock(
             } else {
             LazyColumn(
                 state = dockScroll,
-                Modifier.offset(y = top).width(dockWidth).height(height)
+                modifier = Modifier.offset(y = top).width(dockWidth).height(height)
                     .clip(shape)
                     .then(dockTouch)
                     .background(surfaceColor(theme, MaterialTheme.colorScheme.primary))

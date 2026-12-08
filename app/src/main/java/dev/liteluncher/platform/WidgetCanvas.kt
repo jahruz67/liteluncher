@@ -4,6 +4,7 @@ import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
 import android.graphics.Outline
 import android.os.Build
+import android.os.Bundle
 import android.util.SizeF
 import android.view.Gravity
 import android.view.View
@@ -395,9 +396,9 @@ private class HostedWidgetFrame(
             @Suppress("DEPRECATION")
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    hosted.updateAppWidgetSize(null, listOf(SizeF(widthDp.toFloat(), heightDp.toFloat())))
+                    hosted.updateAppWidgetSize(Bundle(), listOf(SizeF(widthDp.toFloat(), heightDp.toFloat())))
                 } else {
-                    hosted.updateAppWidgetSize(null, widthDp, heightDp, widthDp, heightDp)
+                    hosted.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
                 }
             }.onSuccess {
                 lastWidth = widthDp
