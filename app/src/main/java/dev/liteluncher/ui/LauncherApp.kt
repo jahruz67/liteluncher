@@ -10,8 +10,11 @@ import android.net.Uri
 import android.os.UserManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.*
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -22,8 +25,6 @@ import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
@@ -35,16 +36,17 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -78,6 +80,8 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+
+private data class WorkspacePreview(val from: Screen, val to: Screen, val revision: Long, val progress: Float)
 
 data class WorkspaceActions(
     val launch: (AppEntry) -> Boolean,
@@ -173,6 +177,7 @@ fun LauncherApp(
     val verticalPager = rememberPagerState(initialPage = if (manager.current == Screen.FAVORITES) 1 else 0, pageCount = { 2 })
     val favoritesListState = rememberLazyListState()
     val homeListState = rememberLazyListState()
+    val drawerSavedState = rememberSaveableStateHolder()
 
     val toast: (String) -> Unit = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
     val launch: (AppEntry) -> Boolean = { app ->
@@ -566,7 +571,15 @@ fun LauncherApp(
                 else -> baseScheme.surface
             })
 
-        val shouldScrim = manager.current == Screen.SEARCH || panel == "screens" || panel == "layout"
+        val searching = manager.current == Screen.SEARCH
+        val searchMotion = remember { SeekableTransitionState(searching) }
+        val searchTransition = rememberTransition(searchMotion, label = "Search workspace")
+        val workspaceAlpha by searchTransition.animateFloat(transitionSpec = { tween(160) }, label = "Workspace behind search") {
+            if (it) 0f else 1f
+        }
+        LaunchedEffect(panel, ready, searching) {
+            if (panel.isNotEmpty() || !ready) searchMotion.snapTo(searching)
+        }
 
         MaterialTheme(colorScheme = workspaceScheme) {
         CompositionLocalProvider(LocalContentColor provides foreground, LocalAppDrag provides drag) {
@@ -578,11 +591,14 @@ fun LauncherApp(
                     "Custom" -> parseColor(appearance.backgroundColor).let { it.copy(alpha = it.alpha * appearance.dim) }
                     else -> Color.Black.copy(alpha = appearance.dim)
                 }
-                Box(Modifier.fillMaxSize().background(dimColor))
-
-                if (shouldScrim) {
-                    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .35f)))
-                }
+                Box(Modifier.fillMaxSize().background(dimColor).drawBehind {
+                    val alpha = when {
+                        panel == "screens" || panel == "layout" -> .35f
+                        panel.isEmpty() && drag.active == null -> .35f * (1f - workspaceAlpha)
+                        else -> 0f
+                    }
+                    if (alpha > 0f) drawRect(Color.Black.copy(alpha = alpha))
+                })
 
                 if (!ready) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -615,6 +631,8 @@ fun LauncherApp(
                     var completedNavigation by remember { mutableStateOf<Pair<Long, List<Screen>>?>(null) }
                     var completedVerticalNavigation by remember { mutableStateOf<Long?>(null) }
                     var workspacePointerCount by remember { mutableIntStateOf(0) }
+                    var workspacePreview by remember { mutableStateOf<WorkspacePreview?>(null) }
+                    var previewingBack by remember { mutableStateOf(false) }
                     var dockScrollTouch by remember { mutableStateOf(false) }
                     val onDockScrollTouch: (Boolean) -> Unit = { dockScrollTouch = it }
                     var pageIndicatorsVisible by remember { mutableStateOf(true) }
@@ -686,9 +704,54 @@ fun LauncherApp(
                         listOf(Gesture.SWIPE_UP, Gesture.SWIPE_DOWN).all {
                             state.prefs.gestures[it]?.action == Action.NAVIGATE
                         }
-                    BackHandler(enabled = drag.active == null && folder == null && (horizontalPaging && pager.isScrollInProgress && manager.current in horizontalScreens ||
+                    BackHandler(enabled = !previewingBack && drag.active == null && folder == null && (horizontalPaging && pager.isScrollInProgress && manager.current in horizontalScreens ||
                         verticalPaging && verticalPager.isScrollInProgress)) {
                         navigate(Screen.HOME)
+                    }
+                    val behavior = state.prefs.behavior
+                    val backSource = manager.current
+                    val backStyle = if (backSource.y == 0) behavior.horizontalTransition else behavior.verticalTransition
+                    PredictiveBackHandler(enabled = backSource != Screen.HOME && folder == null && drag.active == null &&
+                        behavior.animations && backStyle != "None" && (previewingBack || !pager.isScrollInProgress && !verticalPager.isScrollInProgress)) { events ->
+                        val source = manager.current
+                        val revision = manager.navigationRevision
+                        previewingBack = true
+                        try {
+                            val previewPager = when {
+                                horizontalPaging && source in horizontalScreens -> pager
+                                verticalPaging && source == Screen.FAVORITES -> verticalPager
+                                else -> null
+                            }
+                            if (previewPager == null) {
+                                events.collect { event -> workspacePreview = WorkspacePreview(source, Screen.HOME, revision, event.progress) }
+                                if (manager.current == source && manager.navigationRevision == revision) {
+                                    query = ""
+                                    navigate(Screen.HOME)
+                                }
+                            } else {
+                                val destination = if (previewPager === pager) horizontalScreens.indexOf(Screen.HOME) else 0
+                                val pages = destination - previewPager.currentPage
+                                val pageSize = previewPager.layoutInfo.pageSize + previewPager.layoutInfo.pageSpacing
+                                previewPager.scroll(MutatePriority.PreventUserInput) {
+                                    var traveled = 0f
+                                    try {
+                                        events.collect { event ->
+                                            traveled += scrollBy(pages * pageSize * event.progress - traveled)
+                                        }
+                                        if (manager.current == source && manager.navigationRevision == revision) {
+                                            query = ""
+                                            navigate(Screen.HOME)
+                                        }
+                                    } finally {
+                                        // Prevent an interrupted back gesture from settling on another page.
+                                        if (manager.navigationRevision == revision) scrollBy(-traveled)
+                                    }
+                                }
+                            }
+                        } finally {
+                            workspacePreview = null
+                            previewingBack = false
+                        }
                     }
                     fun swipeBinding(direction: Direction, fingers: Int): GestureBinding {
                         val gesture = when (direction) {
@@ -700,6 +763,7 @@ fun LauncherApp(
                         return state.prefs.gestures[gesture] ?: GestureBinding()
                     }
                     fun canHandleSwipe(direction: Direction, fingers: Int): Boolean {
+                        if (previewingBack || drag.active != null || folder != null) return false
                         return when (swipeBinding(direction, fingers).action) {
                             Action.NONE -> false
                             Action.NAVIGATE -> {
@@ -736,17 +800,36 @@ fun LauncherApp(
                             }
                             workspacePointerCount = count
                         },
+                        onSwipeProgress = { direction, progress ->
+                            if (!previewingBack) {
+                                val from = manager.current
+                                val to = direction?.takeIf { behavior.animations && canHandleSwipe(it, 1) &&
+                                    swipeBinding(it, 1).action == Action.NAVIGATE }?.let { manager.swipeTarget(it, state.prefs.navigation) }
+                                val style = if (direction == Direction.LEFT || direction == Direction.RIGHT) behavior.horizontalTransition
+                                    else behavior.verticalTransition
+                                workspacePreview = if (to != null && style != "None") WorkspacePreview(from, to, manager.navigationRevision, progress) else null
+                            }
+                        },
                         onSwipe = { direction, fingers -> perform(swipeBinding(direction, fingers), direction) },
-                        onPinch = { inward -> perform(
-                            state.prefs.gestures[if (inward) Gesture.PINCH_IN else Gesture.PINCH_OUT] ?: GestureBinding(),
-                            if (inward) Direction.UP else Direction.DOWN
-                        ) }
+                        onPinch = { inward ->
+                            if (!previewingBack && drag.active == null && folder == null) perform(
+                                state.prefs.gestures[if (inward) Gesture.PINCH_IN else Gesture.PINCH_OUT] ?: GestureBinding(),
+                                if (inward) Direction.UP else Direction.DOWN
+                            )
+                        }
                     )
 
+                    val previewTarget by remember {
+                        derivedStateOf {
+                            workspacePreview?.takeIf { it.from == manager.current && it.revision == manager.navigationRevision &&
+                                drag.active == null && folder == null }?.to
+                        }
+                    }
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout)).then(gestureModifier)) {
                         val renderPage: @Composable (Screen) -> Unit = { screen ->
                             // Clip each workspace page while it moves through the pager.
                             Box(Modifier.fillMaxSize().graphicsLayer { clip = true }
+                                .then(if (previewTarget == screen) Modifier.clearAndSetSemantics {} else Modifier)
                                 .then(if (screen == Screen.SEARCH || screen == Screen.FAVORITES) Modifier.navigationBarsPadding() else Modifier)
                                 .then(if (state.prefs.behavior.borders && (pager.isScrollInProgress || screen != manager.current)) Modifier.border(1.dp, MaterialTheme.colorScheme.outline) else Modifier)) {
                                 when (screen) {
@@ -764,15 +847,9 @@ fun LauncherApp(
                                         showDock = !horizontalPaging,
                                         onDockScrollTouch = onDockScrollTouch
                                     )
-                                    Screen.APPS -> AppDrawer(
-                                        state = state,
-                                        apps = apps,
-                                        repository = model.apps,
-                                        badges = badges,
-                                        actions = actions,
-                                        onVoice = onVoice,
-                                        active = manager.current == Screen.APPS
-                                    )
+                                    Screen.APPS -> drawerSavedState.SaveableStateProvider(Screen.APPS.name) {
+                                        AppDrawer(state, apps, model.apps, badges, actions, onVoice, active = manager.current == Screen.APPS)
+                                    }
                                     Screen.SEARCH -> SearchScreen(
                                         state = state,
                                         apps = apps,
@@ -822,7 +899,18 @@ fun LauncherApp(
                                                 }
                                             }
                                         }
+                                        val searchPrefs = state.prefs.search
+                                        val desktopSearch = Screen.DESKTOP in searchPrefs.barScreens && Screen.SEARCH in state.prefs.navigation.enabledScreens
+                                        val bottomSearch = desktopSearch && searchPrefs.barAtBottom
+                                        val desktopSearchBar: @Composable () -> Unit = {
+                                            Box((if (bottomSearch) Modifier.navigationBarsPadding() else Modifier).padding(horizontal = 8.dp, vertical = 8.dp)) {
+                                                val openSearch = { navigate(Screen.SEARCH) }
+                                                LauncherSearchField("", {}, searchPrefs.barText, openSearch, onVoice.takeIf { searchPrefs.voice },
+                                                    state.prefs.appearance.search, onActivate = openSearch)
+                                            }
+                                        }
                                         Column(Modifier.fillMaxSize()) {
+                                            if (desktopSearch && !bottomSearch) desktopSearchBar()
                                             // Multi-page desktop pagination header
                                             val pageCount = state.prefs.desktop.pageCount
                                             if (pageCount > 1) {
@@ -845,73 +933,97 @@ fun LauncherApp(
                                                 }
                                             }
 
-                                            WidgetCanvas(
-                                                controller = widgets,
-                                                prefs = state.prefs.desktop,
-                                                widgets = pageWidgets,
-                                                onChange = { list ->
-                                                    model.store.update { current ->
-                                                        if (current.prefs.desktop.preventChanges) current else current.copy(widgets = mergeWidgetEdits(current.widgets, pageWidgets, list))
-                                                    }
-                                                },
-                                                modifier = Modifier.weight(1f).fillMaxWidth(),
-                                                onCanvasBounds = { desktopBounds = it },
-                                                blocked = pageObstacles,
-                                                isActive = manager.current == Screen.DESKTOP && (!horizontalPaging || !pager.isScrollInProgress),
-                                                placeholderOverflow = unplaced,
-                                                overlay = {
-                                                    val grid = state.prefs.desktop.grid.copy(columns = state.prefs.desktop.columns, rows = state.prefs.desktop.rows)
-                                                    PositionedWorkspace("desktop:$currentDesktopPage", state, apps, model.apps, grid, badges, actions, Modifier.fillMaxSize())
-                                                    val cellWidth = maxWidth / grid.columns
-                                                    val cellHeight = maxHeight / grid.rows
-                                                    pagePlaceholders.first.forEach { item ->
-                                                        key(item.key) {
-                                                            PendingWidgetTile(item, widgets, Modifier.offset(x = cellWidth * item.column, y = cellHeight * item.row)
-                                                                .width(cellWidth * item.columns).height(cellHeight * item.rows), enabled = !state.prefs.desktop.preventChanges) {
-                                                                removePlaceholder(item)
+                                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                                WidgetCanvas(
+                                                    controller = widgets,
+                                                    prefs = state.prefs.desktop,
+                                                    widgets = pageWidgets,
+                                                    onChange = { list ->
+                                                        model.store.update { current ->
+                                                            if (current.prefs.desktop.preventChanges) current else current.copy(widgets = mergeWidgetEdits(current.widgets, pageWidgets, list))
+                                                        }
+                                                    },
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    onCanvasBounds = { desktopBounds = it },
+                                                    blocked = pageObstacles,
+                                                    isActive = manager.current == Screen.DESKTOP && (!horizontalPaging || !pager.isScrollInProgress),
+                                                    placeholderOverflow = unplaced,
+                                                    overlay = {
+                                                        val grid = state.prefs.desktop.grid.copy(columns = state.prefs.desktop.columns, rows = state.prefs.desktop.rows)
+                                                        PositionedWorkspace("desktop:$currentDesktopPage", state, apps, model.apps, grid, badges, actions, Modifier.fillMaxSize())
+                                                        val cellWidth = maxWidth / grid.columns
+                                                        val cellHeight = maxHeight / grid.rows
+                                                        pagePlaceholders.first.forEach { item ->
+                                                            key(item.key) {
+                                                                PendingWidgetTile(item, widgets, Modifier.offset(x = cellWidth * item.column, y = cellHeight * item.row)
+                                                                    .width(cellWidth * item.columns).height(cellHeight * item.rows), enabled = !state.prefs.desktop.preventChanges) {
+                                                                    removePlaceholder(item)
+                                                                }
                                                             }
                                                         }
+                                                    },
+                                                    onWidgetDeleted = { deleted ->
+                                                        finishWidgetRemoval()
+                                                        widgets.deferRemoval(deleted.id)
+                                                        lastDeletedWidget = deleted
+                                                        lastDeletedAppKey = null
+                                                        snackbarMessage = "Widget deleted"
+                                                        snackbarVisible = true
+                                                        undoSignal++
                                                     }
-                                                },
-                                                onWidgetDeleted = { deleted ->
-                                                    finishWidgetRemoval()
-                                                    widgets.deferRemoval(deleted.id)
-                                                    lastDeletedWidget = deleted
-                                                    lastDeletedAppKey = null
-                                                    snackbarMessage = "Widget deleted"
-                                                    snackbarVisible = true
-                                                    undoSignal++
+                                                )
+                                                if (!desktopPrefs.preventChanges && pageWidgets.isEmpty() && state.pendingWidgets.none { it.page == currentDesktopPage } &&
+                                                    state.workspaceKeys("desktop:$currentDesktopPage").isEmpty() && desktopPrefs.hint) {
+                                                    ExtendedFloatingActionButton(
+                                                        onClick = actions.widgets,
+                                                        containerColor = MaterialTheme.colorScheme.primary,
+                                                        contentColor = Ink,
+                                                        shape = RoundedCornerShape(24.dp),
+                                                        modifier = Modifier.align(Alignment.BottomCenter)
+                                                            .then(if (bottomSearch) Modifier else Modifier.navigationBarsPadding()).padding(bottom = 20.dp)
+                                                    ) {
+                                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                        Spacer(Modifier.width(8.dp))
+                                                        Text("Add Widget", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                                    }
                                                 }
-                                            )
-                                        }
-
-                                        if (!state.prefs.desktop.preventChanges && pageWidgets.isEmpty() && state.pendingWidgets.none { it.page == currentDesktopPage } &&
-                                            state.workspaceKeys("desktop:$currentDesktopPage").isEmpty() && state.prefs.desktop.hint) {
-                                            ExtendedFloatingActionButton(
-                                                onClick = actions.widgets,
-                                                containerColor = MaterialTheme.colorScheme.primary,
-                                                contentColor = Ink,
-                                                shape = RoundedCornerShape(24.dp),
-                                                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 20.dp)
-                                            ) {
-                                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                Spacer(Modifier.width(8.dp))
-                                                Text("Add Widget", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                             }
+                                            if (bottomSearch) desktopSearchBar()
                                         }
                                     }
                                 }
                             }
                         }
 
-                        val searching = manager.current == Screen.SEARCH
-                        val workspaceScreen = if (searching) Screen.HOME else manager.current
+                        fun workspacePage(screen: Screen): Screen = when {
+                            screen == Screen.SEARCH || horizontalPaging && screen in horizontalScreens -> Screen.HOME
+                            verticalPaging && screen == Screen.FAVORITES -> Screen.HOME
+                            else -> screen
+                        }
+                        val workspaceScreen = workspacePage(manager.current)
+                        val searchPreview = previewTarget != null && (searching || previewTarget == Screen.SEARCH)
+                        val previewPage = previewTarget?.let(::workspacePage)?.takeUnless { it == workspaceScreen || searchPreview }
+                        val workspaceMotion = remember { SeekableTransitionState(workspaceScreen) }
+                        LaunchedEffect(workspaceScreen, previewPage, behavior.animations, drag.active != null) {
+                            when {
+                                previewPage != null -> snapshotFlow { workspacePreview?.takeIf { workspacePage(it.to) == previewPage }?.progress }
+                                    .filterNotNull().collect { workspaceMotion.seekTo(it, previewPage) }
+                                !behavior.animations || drag.active != null -> workspaceMotion.snapTo(workspaceScreen)
+                                else -> workspaceMotion.animateTo(workspaceScreen)
+                            }
+                        }
+                        LaunchedEffect(searching, searchPreview, behavior.animations, behavior.verticalTransition, drag.active != null) {
+                            when {
+                                searchPreview -> snapshotFlow { workspacePreview?.takeIf { (it.to == Screen.SEARCH) != searching }?.progress }
+                                    .filterNotNull().collect { searchMotion.seekTo(it, !searching) }
+                                !behavior.animations || behavior.verticalTransition == "None" || drag.active != null -> searchMotion.snapTo(searching)
+                                else -> searchMotion.animateTo(searching)
+                            }
+                        }
                         Box(Modifier.fillMaxSize()) {
                         // Keep the workspace composed while search is open, ready for a held icon.
-                        AnimatedContent(
-                            targetState = if (horizontalPaging && workspaceScreen in horizontalScreens ||
-                                verticalPaging && (workspaceScreen == Screen.HOME || workspaceScreen == Screen.FAVORITES)) Screen.HOME else workspaceScreen,
-                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (searching) 0f else 1f }
+                        rememberTransition(workspaceMotion, label = "Directional workspace").AnimatedContent(
+                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (drag.active != null) 1f else workspaceAlpha }
                                 .then(if (searching) Modifier.clearAndSetSemantics {} else Modifier),
                             transitionSpec = {
                                 val horizontal = initialState.y == 0 && targetState.y == 0
@@ -921,9 +1033,21 @@ fun LauncherApp(
                                 } else if (transition == "Slide") {
                                     val sign = if (targetState.y > initialState.y) 1 else -1
                                     slideInVertically(tween(240)) { it * sign } togetherWith slideOutVertically(tween(240)) { -it * sign }
-                                } else fadeIn(tween(200)) togetherWith fadeOut(tween(200))
-                            },
-                            label = "Directional workspace"
+                                } else if (transition == "Zoom") {
+                                    val incoming = if (horizontal) targetState.x - initialState.x else targetState.y - initialState.y
+                                    val scale = if (incoming > 0) .15f else -.15f
+                                    (fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 1f + scale)) togetherWith
+                                        (fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 1f - scale))
+                                } else if (horizontal) {
+                                    val sign = if (targetState.x > initialState.x) 1 else -1
+                                    (fadeIn(tween(200)) + slideInHorizontally(tween(200)) { it * sign / 6 }) togetherWith
+                                        (fadeOut(tween(200)) + slideOutHorizontally(tween(200)) { -it * sign / 6 })
+                                } else {
+                                    val sign = if (targetState.y > initialState.y) 1 else -1
+                                    (fadeIn(tween(200)) + slideInVertically(tween(200)) { it * sign / 6 }) togetherWith
+                                        (fadeOut(tween(200)) + slideOutVertically(tween(200)) { -it * sign / 6 })
+                                }
+                            }
                         ) { screen ->
                             val renderWorkspace: @Composable () -> Unit = {
                                 if (horizontalPaging && screen == Screen.HOME) {
@@ -940,14 +1064,8 @@ fun LauncherApp(
                                             }
                                         }
                                         if (state.prefs.dock.enabled) {
-                                            val left = state.prefs.dock.side == "Left"
-                                            Box(Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd)
-                                                .graphicsLayer {
-                                                    // Follow the finger without rebuilding the dock as it leaves or returns.
-                                                    val progress = if (state.prefs.dock.showWhenScrolling && pager.isScrollInProgress) 0f else dockHideProgress
-                                                    translationX = size.width * progress * if (left) -1f else 1f
-                                                }) {
-                                                FloatingDock(state, apps, model.apps, badges, actions, pager.isScrollInProgress, onDockScrollTouch)
+                                            Box(Modifier.align(DockEdge.from(state.prefs.dock.side).alignment)) {
+                                                FloatingDock(state, apps, model.apps, badges, actions, pager.isScrollInProgress, onDockScrollTouch) { dockHideProgress }
                                             }
                                         }
                                     }
@@ -963,10 +1081,13 @@ fun LauncherApp(
                                 }
                             } else renderWorkspace()
                         }
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = searching,
-                            enter = if (state.prefs.behavior.animations) fadeIn(tween(160)) else EnterTransition.None,
-                            exit = if (state.prefs.behavior.animations && drag.active == null) fadeOut(tween(160)) else ExitTransition.None
+                        val searchZoom = behavior.verticalTransition == "Zoom"
+                        searchTransition.AnimatedVisibility(
+                            visible = { it },
+                            enter = fadeIn(tween(160)) + if (searchZoom) scaleIn(tween(160), initialScale = .85f)
+                                else slideInVertically(tween(160)) { -it / 8 },
+                            exit = fadeOut(tween(160)) + if (searchZoom) scaleOut(tween(160), targetScale = .85f)
+                                else slideOutVertically(tween(160)) { -it / 8 }
                         ) {
                             Box(Modifier.fillMaxSize().clickable(
                                 interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}
@@ -974,11 +1095,12 @@ fun LauncherApp(
                         }
                         }
 
+                        val bottomDock = state.prefs.dock.takeIf { manager.current == Screen.HOME && it.enabled && it.side == "Bottom" }
                         androidx.compose.animation.AnimatedVisibility(
                             visible = state.prefs.behavior.pageIndicators && horizontalScreens.size > 1 &&
                                 manager.current in horizontalScreens && pageIndicatorsVisible,
                             modifier = Modifier.align(Alignment.BottomCenter)
-                                .windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 8.dp),
+                                .windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 8.dp + (bottomDock?.thickness() ?: 0.dp)),
                             enter = if (state.prefs.behavior.animations) fadeIn(tween(100)) else EnterTransition.None,
                             exit = if (state.prefs.behavior.animations) fadeOut(tween(1000)) else ExitTransition.None
                         ) {
@@ -1021,6 +1143,20 @@ fun LauncherApp(
                 }
                 }
                 DeletionSnackbar(snackbarVisible, snackbarMessage, undoRemoval, Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp))
+                val canSwitchWhileDragging = folder?.id?.let(drag.dismissedFolders::contains) ?: true
+                if (drag.active != null && canSwitchWhileDragging && panel.isEmpty() && Screen.DESKTOP in state.prefs.navigation.enabledScreens) {
+                    val destination = when (manager.current) {
+                        Screen.HOME -> Screen.DESKTOP.takeUnless { state.prefs.desktop.preventChanges }
+                        Screen.DESKTOP -> Screen.HOME.takeUnless { state.prefs.home.preventChanges &&
+                            (!state.prefs.dock.enabled || state.prefs.dock.preventChanges) }
+                        else -> null
+                    }
+                    if (destination != null) {
+                        val topDock = state.prefs.dock.takeIf { manager.current == Screen.HOME && it.enabled && it.side == "Top" }
+                        DragScreenSwitch(drag, destination, navigate, Modifier.align(Alignment.TopCenter)
+                            .windowInsetsPadding(WindowInsets.safeDrawing).padding(top = 8.dp + (topDock?.thickness() ?: 0.dp)))
+                    }
+                }
                 AppDragOverlay(drag, state, model.apps)
                 MaterialTheme(colorScheme = baseScheme) {
                 if (widgetPicker) WidgetPicker(
@@ -1122,7 +1258,6 @@ fun LauncherApp(
         }
     }
 }
-
 @Composable
 private fun Modifier.systemBarBackground(prefs: AppearancePrefs): Modifier {
     if (!prefs.customBarColor) return this
@@ -1142,118 +1277,6 @@ private fun Modifier.systemBarBackground(prefs: AppearancePrefs): Modifier {
         if (bottom > 0f) {
             drawRect(navigationColor, topLeft = Offset(left, size.height - bottom),
                 size = Size((size.width - left - right).coerceAtLeast(0f), bottom))
-        }
-    }
-}
-
-
-@Composable
-internal fun FloatingDock(
-    state: LauncherState,
-    apps: List<AppEntry>,
-    repository: AppsRepository,
-    badges: Map<String, Int>,
-    actions: WorkspaceActions,
-    scrolling: Boolean = false,
-    onScrollTouch: (Boolean) -> Unit = {}
-) {
-    val prefs = state.prefs.dock
-    var idleHidden by remember { mutableStateOf(false) }
-    var interaction by remember { mutableIntStateOf(0) }
-    var touching by remember { mutableStateOf(false) }
-    val accessibility = LocalAccessibilityManager.current
-    val drag = LocalAppDrag.current
-    val dragging = drag?.active != null
-    val hovering = dragging && !prefs.preventChanges && when (val target = drag?.hovered?.target) {
-        is AppDropTarget.Area -> target.area == LayoutArea.DOCK
-        is AppDropTarget.Folder -> target.area == LayoutArea.DOCK && drag?.active?.movingFolderId == null
-        else -> false
-    }
-    val hoverProgress by animateFloatAsState(
-        targetValue = if (hovering) 1f else 0f,
-        animationSpec = tween(if (state.prefs.behavior.animations) 180 else 0),
-        label = "Dock drop expansion"
-    )
-    LaunchedEffect(prefs.autoHide, interaction, scrolling, dragging, touching) {
-        idleHidden = false
-        if (prefs.autoHide && !scrolling && !dragging && !touching) {
-            delay(accessibility?.calculateRecommendedTimeoutMillis(3000L, containsControls = true) ?: 3000L)
-            idleHidden = true
-        }
-    }
-    val hidden = if (scrolling && prefs.showWhenScrolling) false else idleHidden || (scrolling && prefs.hideOnScroll)
-    val isRight = prefs.side == "Right"
-    val dockScroll = rememberLazyListState()
-    val dockWidth = (56 * prefs.iconScale + 12).dp.coerceAtLeast(56.dp)
-    val theme = state.prefs.appearance.dock
-    val shape = if (isRight) RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp)
-        else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
-    val scrollTouch by rememberUpdatedState(onScrollTouch)
-    val dockTouch = Modifier.pointerInput(dockScroll) {
-        try {
-            awaitPointerEventScope {
-                while (true) {
-                    touching = awaitPointerEvent().changes.any { it.pressed }
-                    scrollTouch(touching && (dockScroll.canScrollBackward || dockScroll.canScrollForward))
-                }
-            }
-        } finally {
-            touching = false
-            scrollTouch(false)
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxHeight().width(dockWidth).windowInsetsPadding(WindowInsets.safeDrawing)
-        .then(if (!prefs.preventChanges) Modifier.appDropTarget(AppDropTarget.Area(LayoutArea.DOCK), 1) else Modifier)) {
-        val dockRows = remember(state.dockApps, state.dockFolders, state.shortcuts, state.positions) {
-            val positions = state.workspacePositions("dock", 1, MAX_LAYOUT_APPS).sortedBy { it.row }
-            val placed = positions.mapTo(hashSetOf()) { it.key }
-            buildList<String?> {
-                for (position in positions) {
-                    while (size < position.row) add(null)
-                    add(position.key)
-                }
-                addAll(state.workspaceKeys("dock").filterNot { it in placed })
-            }
-        }
-        val totalItems = dockRows.size + if (prefs.allApps) 1 else 0
-        val itemHeight = (56 * prefs.iconScale + if (prefs.labels) 36 else 16).dp
-        val estimatedHeight = (totalItems.coerceIn(1, prefs.maxItems) * (56 * prefs.iconScale + if (prefs.labels) 36 else 16) + prefs.padding * 2).dp.coerceAtMost(maxHeight)
-        val height = if (prefs.fullWidth) maxHeight else (estimatedHeight + 48.dp * hoverProgress).coerceAtMost(maxHeight)
-        val top = ((maxHeight - height) * prefs.alignment).coerceAtLeast(0.dp)
-        CompositionLocalProvider(LocalContentColor provides surfaceContent(theme)) {
-            if (hidden) {
-                IconButton(onClick = { idleHidden = false; interaction++ }, modifier = Modifier.align(Alignment.Center).then(dockTouch)) {
-                    Icon(if (isRight) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight, "Show dock")
-                }
-            } else {
-            LazyColumn(
-                state = dockScroll,
-                modifier = Modifier.offset(y = top).width(dockWidth).height(height)
-                    .clip(shape)
-                    .then(dockTouch)
-                    .background(surfaceColor(theme, MaterialTheme.colorScheme.primary))
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .7f * hoverProgress), shape),
-                contentPadding = PaddingValues(vertical = prefs.padding.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                val grid = GridPrefs(iconScale = prefs.iconScale, labels = prefs.labels, textScale = .9f)
-                val allAppsButton = @Composable {
-                    IconButton(onClick = { actions.navigate(Screen.APPS) }, modifier = Modifier.size((56 * prefs.iconScale + 16).dp)) {
-                        Icon(Icons.Rounded.Apps, "All applications")
-                    }
-                }
-                if (prefs.allApps && prefs.allAppsLeft) item { allAppsButton() }
-                itemsIndexed(dockRows, key = { row, itemKey -> itemKey?.let { "entry:$it" } ?: "empty:$row" }) { _, itemKey ->
-                    if (itemKey == null) Spacer(Modifier.height(itemHeight))
-                    else WorkspaceEntry(itemKey, "dock", state, apps, repository, grid, badges, actions,
-                        Modifier.fillMaxWidth().height(itemHeight))
-                }
-                if (prefs.allApps && !prefs.allAppsLeft) item { allAppsButton() }
-                if (totalItems == 0) item {
-                    IconButton(onClick = { actions.navigate(Screen.APPS) }) { Icon(Icons.Rounded.Add, "Add apps to dock") }
-                }
-            }
-            }
         }
     }
 }

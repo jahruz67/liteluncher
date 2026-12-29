@@ -186,11 +186,10 @@ private fun AdvancedNavigationDialog(
             ToggleSetting("Animations", state.prefs.behavior.animations) { enabled ->
                 onUpdate { current -> current.copy(prefs = current.prefs.copy(behavior = current.prefs.behavior.copy(animations = enabled))) }
             }
-            val transitions = listOf("Slide", "Fade", "None").map { it to it }
-            ChoiceSetting("Horizontal transition", state.prefs.behavior.horizontalTransition, transitions) { transition ->
+            ChoiceSetting("Horizontal transition", state.prefs.behavior.horizontalTransition, workspaceTransitionChoices) { transition ->
                 onUpdate { current -> current.copy(prefs = current.prefs.copy(behavior = current.prefs.behavior.copy(horizontalTransition = transition))) }
             }
-            ChoiceSetting("Vertical transition", state.prefs.behavior.verticalTransition, transitions) { transition ->
+            ChoiceSetting("Vertical transition", state.prefs.behavior.verticalTransition, workspaceTransitionChoices) { transition ->
                 onUpdate { current -> current.copy(prefs = current.prefs.copy(behavior = current.prefs.behavior.copy(verticalTransition = transition))) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

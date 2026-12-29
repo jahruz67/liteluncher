@@ -20,8 +20,8 @@ Long-press empty Home space for wallpaper, widgets, settings and layout manageme
 
 ## Implemented features
 
-- Floating left/right dock with alignment, icon scaling, folder stacks, scrolling, idle auto-hide, scroll visibility and full-edge presentation. Tap its edge handle to reveal it after hiding.
-- Persistent Home, dock and favorite ordering; folder creation, membership editing, previews and direct fan-out from the dock. Manage layout uses move-up/down controls.
+- Floating dock on any edge with alignment, icon scaling, folder stacks, scrolling, idle auto-hide, scroll visibility and full-edge presentation. Tap its edge handle to reveal it after hiding.
+- Drop between dock entries to insert or reorder them, or onto an app icon to create a folder. Hold a dragged item over the screen switch control to move between Home and Desktop. Open a folder to rename it or sort its entries alphabetically.
 - Integrated date/clock with 12/24-hour formatting, font choices, sizing and validated hex colors.
 - Recently opened apps, voice recognition through the installed Android recognizer, safe inline arithmetic, contacts and native shortcuts. Google, Bing, DuckDuckGo, Yahoo, Wikipedia, Baidu, Ecosia, Startpage and custom URL templates are supported.
 - Real `AppWidgetHost` hosting: Android bind/configure flows, rounded clipping, non-overlapping grid placement, move/resize controls, refresh and removal. Hold a widget or use its accessibility edit action to manage it.

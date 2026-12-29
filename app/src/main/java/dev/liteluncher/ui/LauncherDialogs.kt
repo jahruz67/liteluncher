@@ -6,6 +6,8 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +49,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -348,15 +352,24 @@ fun FolderOverlay(
         else surfaceColor(state.prefs.appearance.launcher, MaterialTheme.colorScheme.primary)
     val background = folderColor.copy(alpha = folderColor.alpha * folderPrefs.opacity)
     val folderContent = contrastContent(folderColor)
+    val opening = remember(folder.id) { Animatable(if (state.prefs.behavior.animations) 0f else 1f) }
+    LaunchedEffect(opening, state.prefs.behavior.animations) {
+        if (state.prefs.behavior.animations) opening.animateTo(1f, tween(170)) else opening.snapTo(1f)
+    }
+    val openMotion = Modifier.graphicsLayer {
+        alpha = opening.value
+        scaleX = .94f + .06f * opening.value
+        scaleY = scaleX
+    }
 
     // Keep the source composed until release so its pointer handler continues the drag.
     Box(Modifier.fillMaxSize().alpha(if (draggingOutside) 0f else 1f).background(ColorForOverlay).imePadding().clickable(onClick = onDismiss)) {
         if (!stack) {
-            Surface(Modifier.align(Alignment.Center).padding(16.dp).widthIn(max = 360.dp)
+            Surface(Modifier.align(Alignment.Center).padding(16.dp).widthIn(max = 360.dp).then(openMotion)
                 .onGloballyPositioned { bounds = it.boundsInRoot() }.appDropTarget(AppDropTarget.Folder(folder.id), 4).clickable {},
                 color = background, contentColor = folderContent, shape = RoundedCornerShape(28.dp)) {
                 Column(Modifier.padding(14.dp)) {
-                    EditableFolderName(folder, state, actions)
+                    FolderHeading(folder, state, apps, actions)
                     LazyColumn(Modifier.heightIn(max = 410.dp)) {
                         items(keys.chunked(3)) { row ->
                             Row(Modifier.fillMaxWidth()) {
@@ -371,14 +384,21 @@ fun FolderOverlay(
                 }
             }
         } else {
-            val left = state.prefs.dock.side == "Left"
+            val edge = DockEdge.from(state.prefs.dock.side)
+            val left = edge == DockEdge.LEFT
+            val inset = state.prefs.dock.thickness() + 12.dp
             LazyColumn(
-                Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd)
-                    .padding(start = if (left) 88.dp else 16.dp, end = if (left) 16.dp else 88.dp)
-                    .widthIn(max = 260.dp).heightIn(max = 460.dp)
+                Modifier.align(edge.alignment).windowInsetsPadding(WindowInsets.safeDrawing)
+                    .absolutePadding(left = if (left) inset else 16.dp, right = if (edge == DockEdge.RIGHT) inset else 16.dp,
+                        top = if (edge == DockEdge.TOP) inset else 0.dp, bottom = if (edge == DockEdge.BOTTOM) inset else 0.dp)
+                    .widthIn(max = 260.dp).heightIn(max = 460.dp).then(openMotion)
                     .onGloballyPositioned { bounds = it.boundsInRoot() }
                     .appDropTarget(AppDropTarget.Folder(folder.id), 4),
-                horizontalAlignment = if (left) Alignment.Start else Alignment.End,
+                horizontalAlignment = when (edge) {
+                    DockEdge.LEFT -> AbsoluteAlignment.Left
+                    DockEdge.RIGHT -> AbsoluteAlignment.Right
+                    else -> Alignment.CenterHorizontally
+                },
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item { Surface(
@@ -387,7 +407,7 @@ fun FolderOverlay(
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(bottom = 4.dp)
                 ) {
-                    EditableFolderName(folder, state, actions, Modifier.padding(horizontal = 12.dp), 12.sp)
+                    FolderHeading(folder, state, apps, actions, Modifier.widthIn(min = 160.dp, max = 240.dp).padding(horizontal = 12.dp), 12.sp)
                 } }
                 itemsIndexed(keys, key = { _, entryKey -> entryKey }) { index, entryKey ->
                     val fan = (kotlin.math.sin((index.toFloat() / (keys.size - 1).coerceAtLeast(1)) * Math.PI) * 24).toInt()
@@ -397,13 +417,43 @@ fun FolderOverlay(
                         shape = RoundedCornerShape(22.dp),
                         shadowElevation = 10.dp,
                         border = BorderStroke(1.dp, Color(0x22FFFFFF)),
-                        modifier = Modifier.offset(x = (if (left) fan else -fan).dp).widthIn(min = 160.dp, max = 240.dp)
+                        modifier = Modifier.absoluteOffset(x = (if (edge.horizontal) 0 else if (left) fan else -fan).dp)
+                            .widthIn(min = 160.dp, max = 240.dp)
                     ) {
                         WorkspaceEntry(entryKey, "folder:${folder.id}", state, apps, repository,
                             state.prefs.home.copy(iconScale = .7f), folderBadges, actions, Modifier.fillMaxWidth(), onDismiss)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FolderHeading(folder: FolderItem, state: LauncherState, apps: List<AppEntry>, actions: WorkspaceActions,
+    modifier: Modifier = Modifier, fontSize: TextUnit = 20.sp) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        EditableFolderName(folder, state, actions, Modifier.weight(1f), fontSize)
+        if (!state.folderLocked(folder.id)) {
+            IconButton(onClick = {
+                val appsByKey = apps.associateBy { it.key }
+                actions.update { current ->
+                    val saved = current.folders.find { it.id == folder.id }
+                    if (saved == null || current.folderLocked(folder.id)) current else {
+                        val container = "folder:${folder.id}"
+                        val shortcuts = current.shortcuts.filter { it.container == container }.associateBy { it.layoutKey }
+                        val labels = java.text.Collator.getInstance().apply { strength = java.text.Collator.SECONDARY }
+                        val order = current.workspaceKeys(container).sortedWith(compareBy(labels) { key ->
+                            shortcuts[key]?.label ?: current.overrides[key]?.label?.takeIf { it.isNotBlank() }
+                                ?: appsByKey[key]?.label ?: key
+                        })
+                        val members = saved.apps.toHashSet()
+                        current.copy(folders = current.folders.map {
+                            if (it.id == folder.id) it.copy(apps = order.filter(members::contains), entryOrder = order) else it
+                        })
+                    }
+                }
+            }) { Icon(Icons.AutoMirrored.Rounded.Sort, "Sort folder alphabetically") }
         }
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import dev.liteluncher.data.Direction
 import dev.liteluncher.data.NavigationPrefs
 import dev.liteluncher.data.Screen
@@ -67,6 +68,13 @@ private fun Offset.swipeDirection(horizontal: Boolean): Direction =
     if (horizontal) if (x < 0f) Direction.LEFT else Direction.RIGHT
     else if (y < 0f) Direction.UP else Direction.DOWN
 
+private fun Offset.distanceToward(direction: Direction): Float = when (direction) {
+    Direction.LEFT -> -x
+    Direction.RIGHT -> x
+    Direction.UP -> -y
+    Direction.DOWN -> y
+}
+
 private fun PointerEvent.hasConsumedMotion(): Boolean = changes.any {
     it.pressed && it.previousPressed && it.position != it.previousPosition && it.isConsumed
 }
@@ -98,12 +106,14 @@ internal fun Modifier.launcherGestures(
     canSwipe: (Direction, Int) -> Boolean,
     interceptVerticalSwipe: (Direction) -> Boolean,
     onSwipe: (Direction, Int) -> Unit,
+    onSwipeProgress: (Direction?, Float) -> Unit,
     onPinch: (Boolean) -> Unit,
     onPointerCountChange: (Int) -> Unit
 ): Modifier {
     val swipeEnabled by rememberUpdatedState(canSwipe)
     val interceptVertical by rememberUpdatedState(interceptVerticalSwipe)
     val swipeAction by rememberUpdatedState(onSwipe)
+    val swipeProgress by rememberUpdatedState(onSwipeProgress)
     val pinchAction by rememberUpdatedState(onPinch)
     val pointerCountAction by rememberUpdatedState(onPointerCountChange)
     return pointerInput(manager) {
@@ -112,12 +122,14 @@ internal fun Modifier.launcherGestures(
             val screen = manager.current
             val revision = manager.navigationRevision
             val slop = viewConfiguration.touchSlop
+            val velocityTracker = VelocityTracker()
             var event = currentEvent
             var pointerCount = 0
             var displacement = Offset.Zero
             var horizontal: Boolean? = null
             var pair: TwoFingerMotion? = null
             var claimed = false
+            var claimedDirection: Direction? = null
             var blocked = false
             var previousMotion = currentEvent
             try {
@@ -149,14 +161,21 @@ internal fun Modifier.launcherGestures(
                         }
                     } else {
                         val change = event.changes.firstOrNull { it.id == down.id }
-                        if (change != null) displacement = change.position - down.position
+                        if (change != null) {
+                            displacement = change.position - down.position
+                            if (!change.pressed && change.uptimeMillis - change.previousUptimeMillis > 40) velocityTracker.resetTracking()
+                            else velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        }
                         val previousAxis = horizontal
                         if (horizontal == null && maxOf(abs(displacement.x), abs(displacement.y)) > slop) {
                             horizontal = abs(displacement.x) > abs(displacement.y)
                         }
-                        if (!blocked && (horizontal == false && change?.pressed == true &&
+                        if (!claimed && !blocked && (horizontal == false && change?.pressed == true &&
                                 interceptVertical(displacement.swipeDirection(horizontal = false)) ||
-                                previousAxis != null && swipeEnabled(displacement.swipeDirection(previousAxis), 1))) claimed = true
+                                previousAxis != null && swipeEnabled(displacement.swipeDirection(previousAxis), 1))) {
+                            claimedDirection = displacement.swipeDirection(horizontal == true)
+                            claimed = true
+                        }
                     }
                     if (claimed) event.changes.forEach { it.consume() }
                     val finalEvent = awaitPointerEvent(PointerEventPass.Final)
@@ -168,12 +187,19 @@ internal fun Modifier.launcherGestures(
                             finalEvent.changes.forEach { it.consume() }
                         }
                     }
+                    val direction = claimedDirection
+                    if (!blocked && pointerCount == 1 && direction != null && pressedCount > 0) {
+                        val extent = if (horizontal == true) size.width.toFloat() else minOf(size.height * .52f, size.width.toFloat())
+                        val distance = displacement.distanceToward(direction)
+                        swipeProgress(direction, ((distance - slop) / extent.coerceAtLeast(1f)).coerceIn(0f, 1f))
+                    } else if (pressedCount > 0) swipeProgress(null, 0f)
                     if (pressedCount == 0) break
                     previousMotion = finalEvent
                     event = awaitPointerEvent(PointerEventPass.Initial)
                 }
             } finally {
                 pointerCountAction(0)
+                swipeProgress(null, 0f)
             }
             if (!claimed || blocked || manager.current != screen || manager.navigationRevision != revision || pointerCount > 2) return@awaitEachGesture
 
@@ -183,17 +209,21 @@ internal fun Modifier.launcherGestures(
                 displacement = motion.translation
                 horizontal = abs(displacement.x) > abs(displacement.y)
                 val spanChange = motion.spanChange
-                if (abs(spanChange) > 64 * density && abs(spanChange) / 2 >= displacement.getDistance() - slop) {
+                if (abs(spanChange) > 40 * density && abs(spanChange) / 2 >= displacement.getDistance() - slop) {
                     if (screen == Screen.HOME) pinchAction(spanChange < 0f)
                     return@awaitEachGesture
                 }
             }
             val axis = horizontal ?: return@awaitEachGesture
-            val direction = displacement.swipeDirection(axis)
-            val distance = if (axis) abs(displacement.x) else abs(displacement.y)
+            val direction = if (motion == null) claimedDirection ?: return@awaitEachGesture else displacement.swipeDirection(axis)
+            val distance = displacement.distanceToward(direction)
             val verticalWorkspaceSwipe = !axis && (screen == Screen.HOME || screen == Screen.FAVORITES && direction == Direction.DOWN && pointerCount == 1)
-            val threshold = maxOf((if (verticalWorkspaceSwipe) 48 else 68) * density, slop * 2)
-            if (distance > threshold && (motion == null || motion.movesTogether(direction, slop)) && swipeEnabled(direction, pointerCount)) {
+            val threshold = maxOf((if (motion != null || verticalWorkspaceSwipe) 48 else 68) * density, slop * 2)
+            val velocity = if (motion == null) velocityTracker.calculateVelocity() else null
+            val forwardVelocity = (velocity?.let { Offset(it.x, it.y) } ?: Offset.Zero).distanceToward(direction)
+            val flick = motion == null && distance > maxOf(12 * density, slop * 1.5f) && forwardVelocity > 320 * density
+            if ((distance > threshold || flick) && forwardVelocity > -850 * density &&
+                (motion == null || motion.movesTogether(direction, slop)) && swipeEnabled(direction, pointerCount)) {
                 swipeAction(direction, pointerCount)
             }
         }

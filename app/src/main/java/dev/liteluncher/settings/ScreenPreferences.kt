@@ -75,12 +75,23 @@ internal fun LazyListScope.dockPreferences(p: LauncherPrefs, update: ((LauncherP
         val d = p.dock
         ToggleSetting("Show Dock", d.enabled) { v -> update { it.copy(dock = it.dock.copy(enabled = v)) } }
         ToggleSetting("All Apps Button", d.allApps) { v -> update { it.copy(dock = it.dock.copy(allApps = v)) } }
-        ToggleSetting("All Apps button on left side", d.allAppsLeft) { v -> update { it.copy(dock = it.dock.copy(allAppsLeft = v)) } }
+        ToggleSetting("All Apps button first", d.allAppsLeft) { v -> update { it.copy(dock = it.dock.copy(allAppsLeft = v)) } }
         ToggleSetting("Open folder as stack", d.folderStack) { v -> update { it.copy(dock = it.dock.copy(folderStack = v)) } }
-        ChoiceSetting("Position", d.side, listOf("Right", "Left").map { it to it }) { v -> update { it.copy(dock = it.dock.copy(side = v)) } }
-        ToggleSetting("Use full height", d.fullWidth) { v -> update { it.copy(dock = it.dock.copy(fullWidth = v)) } }
+        ChoiceSetting("Position", d.side, listOf("Right", "Left", "Top", "Bottom").map { it to it }) { v -> update { it.copy(dock = it.dock.copy(side = v)) } }
+        ToggleSetting(if (d.side == "Top" || d.side == "Bottom") "Use full width" else "Use full height", d.fullWidth) { v -> update { it.copy(dock = it.dock.copy(fullWidth = v)) } }
         FloatSetting("Alignment", d.alignment, 0f..1f) { v -> update { it.copy(dock = it.dock.copy(alignment = v)) } }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("Top"); Text("Bottom") }
+        ChoiceSetting<DockHideDelay?>("Hide automatically", d.autoHideDelay.takeIf { d.autoHide }, listOf(
+            null to "Never", DockHideDelay.THREE_SECONDS to "After 3 seconds", DockHideDelay.SIX_SECONDS to "After 6 seconds",
+            DockHideDelay.UNTIL_TAPPED to "Until tapped"
+        )) { delay ->
+            update { it.copy(dock = it.dock.copy(autoHide = delay != null, autoHideDelay = delay ?: it.dock.autoHideDelay)) }
+        }
+        ToggleSetting("Hide while scrolling between pages", d.hideOnScroll) { v ->
+            update { it.copy(dock = it.dock.copy(hideOnScroll = v, showWhenScrolling = !v && it.dock.showWhenScrolling)) }
+        }
+        ToggleSetting("Keep visible while scrolling between pages", d.showWhenScrolling) { v ->
+            update { it.copy(dock = it.dock.copy(showWhenScrolling = v, hideOnScroll = !v && it.dock.hideOnScroll)) }
+        }
         ToggleSetting("Prevent changes", d.preventChanges) { v -> update { it.copy(dock = it.dock.copy(preventChanges = v)) } }
         FloatSetting("Icon Size", d.iconScale, .5f..1.5f) { v -> update { it.copy(dock = it.dock.copy(iconScale = v)) } }
     } }
@@ -149,7 +160,7 @@ internal fun LazyListScope.searchPreferences(state: LauncherState, update: ((Lau
         var screens by remember { mutableStateOf(false) }
         SettingsLink("Show search bar", s.barScreens.joinToString { it.title }) { screens = true }
         if (screens) AlertDialog(onDismissRequest = { screens = false }, title = { Text("Show search bar") }, text = {
-            Column { listOf(Screen.HOME, Screen.APPS, Screen.FAVORITES).forEach { screen ->
+            Column { listOf(Screen.HOME, Screen.APPS, Screen.FAVORITES, Screen.DESKTOP).forEach { screen ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(screen in s.barScreens, { v -> update { it.copy(search = it.search.copy(barScreens = if (v) it.search.barScreens + screen else it.search.barScreens - screen)) } }); Text(screen.title)
                 }

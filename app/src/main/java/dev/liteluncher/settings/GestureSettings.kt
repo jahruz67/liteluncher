@@ -53,13 +53,16 @@ internal fun LazyListScope.gestureSettings(
     update: ((LauncherPrefs) -> LauncherPrefs) -> Unit
 ) {
     item {
+        var showGuide by rememberSaveable { mutableStateOf(false) }
         SettingsSection("Gesture actions") {
             SettingsNote("Choose a launcher action, an installed app, or an app's native shortcut for each gesture. App targets keep their activity and Android profile identity.")
             SettingsNote("Screen navigation also follows the finger count selected in Manage screens.")
+            TextButton(onClick = { showGuide = true }) { Text("Gesture guide") }
             TextButton(onClick = { update { it.copy(gestures = defaultGestures()) } }) {
                 Text("Restore default gestures")
             }
         }
+        if (showGuide) GestureGuide(prefs) { showGuide = false }
     }
     items(Gesture.entries, key = { it.name }) { gesture ->
         GestureSetting(gesture, prefs.gestures[gesture] ?: GestureBinding(), apps) { binding ->

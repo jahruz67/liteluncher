@@ -15,6 +15,8 @@ enum class ThemeMode { LIGHT, DARK, SYSTEM, ADVANCED }
 @Serializable
 enum class SurfaceTheme { GLASS, DARK, LIGHT, ACCENT }
 @Serializable
+enum class DrawerIndex { LEFT, RIGHT, HIDDEN }
+@Serializable
 enum class IconShape { SQUIRCLE, CIRCLE, ROUNDED_SQUARE, TEARDROP, ORIGINAL }
 @Serializable
 enum class WebEngine { GOOGLE, BING, DUCKDUCKGO, YAHOO, WIKIPEDIA, BAIDU, ECOSIA, NAVER, QWANT, STARTPAGE, BRAVE, CUSTOM }
@@ -79,12 +81,18 @@ data class ClockPrefs(
     val showDay: Boolean = true, val textScale: Float = 1f
 )
 @Serializable
+enum class DockHideDelay(val visibleMillis: Long) {
+    THREE_SECONDS(3_000L), SIX_SECONDS(6_000L), UNTIL_TAPPED(4_000L)
+}
+
+@Serializable
 data class DockPrefs(
     val enabled: Boolean = true, val side: String = "Right", val alignment: Float = .5f,
     val iconScale: Float = 1f, val maxItems: Int = 5, val autoHide: Boolean = false,
     val hideOnScroll: Boolean = false, val fullWidth: Boolean = false, val folderStack: Boolean = true,
     val labels: Boolean = false, val padding: Int = 8, val allApps: Boolean = false,
-    val allAppsLeft: Boolean = false, val showWhenScrolling: Boolean = false, val preventChanges: Boolean = false
+    val allAppsLeft: Boolean = false, val showWhenScrolling: Boolean = false, val preventChanges: Boolean = false,
+    val autoHideDelay: DockHideDelay = DockHideDelay.THREE_SECONDS
 )
 @Serializable
 data class NavigationPrefs(
@@ -148,7 +156,8 @@ data class LauncherPrefs(
     val search: SearchPrefs = SearchPrefs(), val desktop: DesktopPrefs = DesktopPrefs(),
     val favorites: FavoritesPrefs = FavoritesPrefs(), val appearance: AppearancePrefs = AppearancePrefs(),
     val badges: BadgePrefs = BadgePrefs(), val folders: FolderPrefs = FolderPrefs(),
-    val behavior: BehaviorPrefs = BehaviorPrefs(), val gestures: Map<Gesture, GestureBinding> = defaultGestures()
+    val behavior: BehaviorPrefs = BehaviorPrefs(), val gestures: Map<Gesture, GestureBinding> = defaultGestures(),
+    val drawerIndex: DrawerIndex = DrawerIndex.RIGHT
 )
 @Serializable
 data class BackupIcon(val bitmap: String = "", val packageName: String = "", val resourceName: String = "")

@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -34,12 +36,14 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.liteluncher.data.*
 import dev.liteluncher.platform.AppEntry
 import dev.liteluncher.platform.AppsRepository
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 internal data class DraggedApp(val app: AppEntry, val source: LayoutArea?, val token: Any, val folderId: String?, val movingFolderId: String? = null, val desktopPage: Int? = null)
 internal data class AppDropRegion(val bounds: Rect, val target: AppDropTarget, val priority: Int)
@@ -60,12 +64,15 @@ internal class AppDragController(private val onDragStart: () -> Unit, private va
     private var slop = 0f
     val regions = mutableStateMapOf<Any, AppDropRegion>()
     val dismissedFolders = mutableStateListOf<String>()
+    var navigationZone by mutableStateOf<Rect?>(null)
     val hovered by derivedStateOf {
-        if (active == null) null else {
+        val item = active
+        if (item == null || navigationZone?.contains(position) == true) null else {
             var best: AppDropRegion? = null
             val point = position
             for (region in regions.values) {
                 if (region.priority <= (best?.priority ?: Int.MIN_VALUE) || !region.bounds.contains(point)) continue
+                if (item.movingFolderId != null && region.target is AppDropTarget.CreateFolder) continue
                 val folder = region.target as? AppDropTarget.Folder
                 if (folder == null || folder.id !in dismissedFolders) best = region
             }
@@ -218,7 +225,7 @@ internal fun Modifier.appIconGestures(
         .combinedClickable(onClick = onClick ?: {}, onLongClick = if (onMenu != null) showMenu else null)
     val target: AppDropTarget? = if (movingFolderId != null) AppDropTarget.Folder(movingFolderId, area = area, desktopPage = desktopPage)
         else if (folderId != null) AppDropTarget.Folder(folderId, app.key) else area?.let { AppDropTarget.Area(it, app.key) }
-    val folderTarget = if (movingFolderId == null && folderId == null && area != null && area != LayoutArea.FAVORITES && area != LayoutArea.DOCK)
+    val folderTarget = if (movingFolderId == null && folderId == null && area != null && area != LayoutArea.FAVORITES)
         AppDropTarget.CreateFolder(area, app.key) else null
     return then(if (target != null) Modifier.appDropTarget(target, if (folderId != null) 5 else 4) else Modifier)
         .then(if (folderTarget != null) Modifier.appDropTarget(folderTarget, 5, centerOnly = true) else Modifier)
@@ -248,6 +255,31 @@ internal fun Modifier.appIconGestures(
             .clickable(interactionSource = interactionSource, indication = null) { click?.invoke() }
         else Modifier)
         .semantics { if (onMenu != null) onLongClick(label = "App actions") { showMenu(); true } }
+}
+
+@Composable
+internal fun DragScreenSwitch(drag: AppDragController, destination: Screen, navigate: (Screen) -> Unit, modifier: Modifier) {
+    var switched by remember(drag) { mutableStateOf(false) }
+    val inside by remember(drag) { derivedStateOf { drag.navigationZone?.contains(drag.position) == true } }
+    val onNavigate by rememberUpdatedState(navigate)
+    DisposableEffect(drag) { onDispose { drag.navigationZone = null } }
+    LaunchedEffect(inside, destination) {
+        if (!inside) switched = false
+        else if (!switched) {
+            delay(550)
+            if (drag.active != null && inside) {
+                switched = true
+                onNavigate(destination)
+            }
+        }
+    }
+    Surface(modifier.onGloballyPositioned { drag.navigationZone = it.boundsInRoot() },
+        color = if (inside) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.large) {
+        val label = if (destination == Screen.HOME) "Home" else destination.title
+        Text("Hold here for $label", Modifier.widthIn(min = 172.dp).padding(horizontal = 18.dp, vertical = 10.dp), textAlign = TextAlign.Center,
+            color = if (inside) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
+    }
 }
 
 @Composable

@@ -9,7 +9,7 @@ internal const val MAX_LAYOUT_APPS = 2_048
 enum class LayoutArea(val title: String) { HOME("Home"), DOCK("Dock"), FAVORITES("Favorites") }
 
 internal sealed interface AppDropTarget {
-    data class Area(val area: LayoutArea, val atKey: String? = null) : AppDropTarget
+    data class Area(val area: LayoutArea, val atKey: String? = null, val insertBefore: Boolean = false) : AppDropTarget
     data class CreateFolder(val area: LayoutArea, val atKey: String) : AppDropTarget
     data class Folder(val id: String, val atKey: String? = null, val area: LayoutArea? = null, val desktopPage: Int? = null) : AppDropTarget
     data class DesktopCell(val page: Int, val column: Int, val row: Int) : AppDropTarget
@@ -289,6 +289,9 @@ internal fun applyFolderDrop(state: LauncherState, id: String, source: LayoutAre
     ).withoutSource(targetArea = area)
     val container = if (area == LayoutArea.HOME) "home" else "dock"
     val anchor = (target as? AppDropTarget.Area)?.atKey ?: (target as? AppDropTarget.Folder)?.let { "folder:${it.id}" }
+    if (area == LayoutArea.DOCK && target is AppDropTarget.Area && target.insertBefore) {
+        return LayoutEditResult(next.insertDockEntry(state, "folder:$id", anchor))
+    }
     return LayoutEditResult(if (anchor != null) next.positionBefore(state, container, "folder:$id", anchor)
         else next.reorderPositions(container, before.map { "folder:$it" }, ordered.map { "folder:$it" }))
 }
@@ -325,7 +328,9 @@ private fun placeLayoutApp(state: LauncherState, key: String, source: LayoutArea
     val ordered = if (from >= 0 && to >= 0) list.moveLayoutItem(from, to)
         else (list - key).toMutableList().apply { add(if (to >= 0) to.coerceAtMost(size) else size, key) }
     var next = state.withLayoutApps(area, ordered)
-    if (area != LayoutArea.FAVORITES && target.atKey != null && key !in list) {
+    if (area == LayoutArea.DOCK && target.insertBefore) {
+        next = next.insertDockEntry(state, key, target.atKey)
+    } else if (area != LayoutArea.FAVORITES && target.atKey != null && key !in list) {
         next = next.positionBefore(state, if (area == LayoutArea.HOME) "home" else "dock", key, target.atKey)
     }
     if (source != null && source != area && source != LayoutArea.FAVORITES && area != LayoutArea.FAVORITES) {
@@ -337,13 +342,21 @@ private fun placeLayoutApp(state: LauncherState, key: String, source: LayoutArea
     return LayoutEditResult(next)
 }
 
-private fun LauncherState.positionBefore(before: LauncherState, container: String, key: String, anchor: String): LauncherState {
+private fun LauncherState.insertDockEntry(before: LauncherState, key: String, anchor: String?): LauncherState {
+    val positioned = if (anchor == key) copy(positions = positions.filterNot { it.container == "dock" } +
+        before.positions.filter { it.container == "dock" }) else positionBefore(before, "dock", key, anchor)
+    val order = positioned.workspacePositions("dock", 1, MAX_LAYOUT_APPS).sortedBy { it.row }.map { it.key }
+    return positioned.copy(dockApps = order.filter { it in dockApps },
+        dockFolders = order.mapNotNull { it.takeIf { it.startsWith("folder:") }?.substringAfter(':') }.filter { it in dockFolders })
+}
+
+private fun LauncherState.positionBefore(before: LauncherState, container: String, key: String, anchor: String?): LauncherState {
     val columns = if (container == "home") prefs.home.columns else 1
     val rows = if (container == "home") prefs.home.rows else MAX_LAYOUT_APPS
     val old = before.workspacePositions(container, columns, rows)
-    val order = before.workspaceKeys(container).toMutableList().apply {
+    val order = (if (container == "dock") old.sortedBy { it.row }.map { it.key } else before.workspaceKeys(container)).toMutableList().apply {
         remove(key)
-        val index = indexOf(anchor)
+        val index = anchor?.let(::indexOf) ?: -1
         add(if (index < 0) size else index, key)
     }
     val oldCells = old.mapTo(hashSetOf()) { it.column to it.row }

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -103,6 +104,11 @@ fun HomeScreen(
     val context = LocalContext.current
     val showSearchBar = Screen.HOME in state.prefs.search.barScreens && Screen.SEARCH in state.prefs.navigation.enabledScreens
     val barAtBottom = state.prefs.search.barAtBottom
+    val dock = state.prefs.dock
+    val dockEdge = DockEdge.from(dock.side)
+    val dockInset = if (dock.enabled) dock.thickness() else 0.dp
+    val sideInset = Modifier.absolutePadding(left = if (dockEdge == DockEdge.LEFT) dockInset else 0.dp,
+        right = if (dockEdge == DockEdge.RIGHT) dockInset else 0.dp)
 
     Box(Modifier.fillMaxSize()) {
     Column(
@@ -115,6 +121,7 @@ fun HomeScreen(
             )
             .padding(horizontal = prefs.borderPaddingDp.dp)
     ) {
+        if (dock.enabled && dockEdge == DockEdge.TOP) Spacer(Modifier.height(dockInset))
         if (showSearchBar && !barAtBottom) {
             Spacer(Modifier.height(8.dp))
             LauncherSearchField(
@@ -136,11 +143,8 @@ fun HomeScreen(
         }
 
         if (prefs.listMode || state.positions.any { it.container == "home" } || state.workspaceKeys("home").size > prefs.columns * prefs.rows || selected.size < state.homeApps.size) {
-            val dockInset = if (state.prefs.dock.enabled) (56 * state.prefs.dock.iconScale + 12).dp else 0.dp
             PositionedWorkspace("home", state, apps, repository, prefs, badges, actions,
-                Modifier.weight(1f).fillMaxWidth().padding(
-                    start = if (state.prefs.dock.side == "Left") dockInset else 0.dp,
-                    end = if (state.prefs.dock.side == "Right") dockInset else 0.dp), listState = listState)
+                Modifier.weight(1f).fillMaxWidth().then(sideInset), listState = listState)
         } else if (selected.isEmpty() && folders.isEmpty() && homeShortcuts.isEmpty()) {
             Box(Modifier.weight(1f)) {
                 EmptyCard(Icons.Rounded.Home, "A home of your own", "Hold an app in the app drawer to add it to Home.", "Add apps", { actions.navigate(Screen.APPS) })
@@ -148,11 +152,7 @@ fun HomeScreen(
         } else {
             val slotCount = prefs.rows * prefs.columns
             val filledSlots = selected.size + folders.size + homeShortcuts.size
-            val dockInset = if (state.prefs.dock.enabled) (56 * state.prefs.dock.iconScale + 12).dp else 0.dp
-            BoxWithConstraints(Modifier.weight(1f).padding(
-                start = if (state.prefs.dock.side == "Left") dockInset else 0.dp,
-                end = if (state.prefs.dock.side == "Right") dockInset else 0.dp
-            )) {
+            BoxWithConstraints(Modifier.weight(1f).then(sideInset)) {
             val spacing = if (prefs.listMode) (prefs.spacing / 2).dp else 0.dp
             val rowHeight = if (prefs.listMode) 88.dp else (maxHeight / prefs.rows)
             LazyVerticalGrid(
@@ -218,13 +218,13 @@ fun HomeScreen(
                 theme = state.prefs.appearance.search,
                 onActivate = { actions.navigate(Screen.SEARCH) }
             )
-            Spacer(Modifier.navigationBarsPadding().height(8.dp))
-        } else {
-            Spacer(Modifier.height(8.dp))
         }
+        if (dock.enabled && dockEdge == DockEdge.BOTTOM) Spacer(Modifier.navigationBarsPadding().height(dockInset))
+        else if (showSearchBar && barAtBottom) Spacer(Modifier.navigationBarsPadding().height(8.dp))
+        else Spacer(Modifier.height(8.dp))
     }
         if (showDock && state.prefs.dock.enabled) {
-            Box(Modifier.align(if (state.prefs.dock.side == "Left") Alignment.CenterStart else Alignment.CenterEnd)) {
+            Box(Modifier.align(dockEdge.alignment)) {
                 FloatingDock(state, apps, repository, badges, actions, onScrollTouch = onDockScrollTouch)
             }
         }
@@ -482,8 +482,13 @@ fun AppDrawer(
         }
     }
 
-    Box(Modifier.fillMaxSize().padding(start = prefs.borderPaddingDp.dp, end = 2.dp)) {
-    Column(Modifier.fillMaxSize().padding(end = 28.dp).imePadding()) {
+    val index = state.prefs.drawerIndex
+    Box(Modifier.fillMaxSize().absolutePadding(
+        left = if (index == DrawerIndex.LEFT) 2.dp else prefs.borderPaddingDp.dp,
+        right = if (index == DrawerIndex.LEFT) prefs.borderPaddingDp.dp else 2.dp)) {
+    Column(Modifier.fillMaxSize().absolutePadding(
+        left = if (index == DrawerIndex.LEFT) 28.dp else 0.dp,
+        right = if (index == DrawerIndex.RIGHT) 28.dp else 0.dp).imePadding()) {
         if (showSearchBar && !state.prefs.search.barAtBottom) searchField()
         if (rows.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             if (content != null) EmptyCard(Icons.Rounded.SearchOff, "No applications found", "Try another name or review your hidden apps in Settings.")
@@ -518,7 +523,8 @@ fun AppDrawer(
     }
 
             // Keep the rail outside IME padding so its letters stay in fixed positions.
-            Box(Modifier.align(Alignment.CenterEnd).width(28.dp).fillMaxHeight()
+            if (index != DrawerIndex.HIDDEN) Box(Modifier.align(if (index == DrawerIndex.LEFT) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight)
+                .width(28.dp).fillMaxHeight()
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(
                 top = if (showSearchBar && !state.prefs.search.barAtBottom) searchBarHeight else 0.dp,
                 bottom = if (showSearchBar && state.prefs.search.barAtBottom) searchBarHeight else 0.dp
@@ -562,7 +568,8 @@ fun AppDrawer(
                 }
             }
             scrubLetter?.let { letter ->
-                Surface(Modifier.offset { IntOffset((-54).dp.roundToPx(), scrubY.roundToInt() - 24.dp.roundToPx()) }.size(48.dp),
+                Surface(Modifier.absoluteOffset { IntOffset((if (index == DrawerIndex.LEFT) 32 else -54).dp.roundToPx(),
+                    scrubY.roundToInt() - 24.dp.roundToPx()) }.size(48.dp),
                     shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
                     Box(contentAlignment = Alignment.Center) { Text(letter, fontSize = 24.sp) }
                 }

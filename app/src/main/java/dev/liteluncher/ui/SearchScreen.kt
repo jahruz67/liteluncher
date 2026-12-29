@@ -26,7 +26,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -282,13 +285,17 @@ fun SearchScreen(
                 if (recentApps.isNotEmpty()) {
                     item { SectionLabel("Recent apps", "Clear", { actions.update { it.copy(history = emptyList()) } }) }
                     items(recentApps, key = { it.key }) { app ->
+                        var iconBounds by remember { mutableStateOf(Rect.Zero) }
                         Row(
-                            Modifier.fillMaxWidth().padding(vertical = 4.dp, horizontal = 4.dp)
-                                .clickable { actions.launch(app) }
-                                .clip(RoundedCornerShape(12.dp)),
+                            Modifier.fillMaxWidth().padding(horizontal = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .appIconGestures(app, area = null, enabled = app.key !in state.hiddenApps,
+                                    onClick = { keyboard?.hide(); actions.launch(app) },
+                                    onMenu = { actions.menu(app) }, menuBounds = { iconBounds })
+                                .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AppIcon(app, repository, state, 40)
+                            AppIcon(app, repository, state, 40, Modifier.onGloballyPositioned { iconBounds = it.boundsInRoot() })
                             Text(
                                 text = state.overrides[app.key]?.label?.ifBlank { app.label } ?: app.label,
                                 fontSize = 14.sp,

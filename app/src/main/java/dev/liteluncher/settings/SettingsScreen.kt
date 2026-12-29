@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.liteluncher.data.ClockPrefs
+import dev.liteluncher.data.DrawerIndex
 import dev.liteluncher.data.GridPrefs
 import dev.liteluncher.data.IconShape
 import dev.liteluncher.data.LauncherPrefs
@@ -97,6 +98,10 @@ fun SettingsScreen(
                             FloatSetting("Text Size", state.prefs.drawer.textScale, .5f..1.5f) { next -> update { it.copy(drawer = it.drawer.copy(textScale = next)) } }
                             ToggleSetting("Multiline Labels", state.prefs.drawer.multiline) { next -> update { it.copy(drawer = it.drawer.copy(multiline = next)) } }
                             ToggleSetting("List layout", state.prefs.drawer.listMode) { next -> update { it.copy(drawer = it.drawer.copy(listMode = next)) } }
+                            ChoiceSetting("Alphabetical index", state.prefs.drawerIndex,
+                                listOf(DrawerIndex.LEFT to "Left", DrawerIndex.RIGHT to "Right", DrawerIndex.HIDDEN to "Hidden")) { next ->
+                                update { it.copy(drawerIndex = next) }
+                            }
                         }
                     }
                     "Favorites" -> favoritePreferences(state, apps, update, onUpdate, onUsageAccess, onRequestContacts)
@@ -301,6 +306,8 @@ private fun LazyListScope.folderSettings(prefs: LauncherPrefs, update: ((Launche
     }
 }
 
+internal val workspaceTransitionChoices = listOf("Slide", "Fade", "Zoom", "None").map { it to it }
+
 internal fun LazyListScope.behaviorSettings(prefs: LauncherPrefs, update: ((LauncherPrefs) -> LauncherPrefs) -> Unit) {
     item {
         val behavior = prefs.behavior
@@ -323,10 +330,10 @@ internal fun LazyListScope.behaviorSettings(prefs: LauncherPrefs, update: ((Laun
             ChoiceSetting("Alignment", behavior.wallpaperAlignment, listOf("Center" to "Center", "Left" to "Left", "Right" to "Right")) { next ->
                 update { it.copy(behavior = it.behavior.copy(wallpaperAlignment = next)) }
             }
-            ChoiceSetting("Horizontal screen transitions", behavior.horizontalTransition, listOf("Slide", "Fade", "None").map { it to it }) { next ->
+            ChoiceSetting("Horizontal screen transitions", behavior.horizontalTransition, workspaceTransitionChoices) { next ->
                 update { it.copy(behavior = it.behavior.copy(horizontalTransition = next)) }
             }
-            ChoiceSetting("Vertical screen transitions", behavior.verticalTransition, listOf("Fade", "Slide", "None").map { it to it }) { next ->
+            ChoiceSetting("Vertical screen transitions", behavior.verticalTransition, workspaceTransitionChoices) { next ->
                 update { it.copy(behavior = it.behavior.copy(verticalTransition = next)) }
             }
             ToggleSetting("Show screen borders when scrolling", behavior.borders) { next ->
